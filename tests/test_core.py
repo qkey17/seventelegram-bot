@@ -254,6 +254,21 @@ class TimelineTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_VIDEO_TOOLS, "FFmpeg and ffprobe are needed for these local integration tests")
 class VideoTests(Files):
+    @unittest.skipUnless(all((SOURCES.parent / "budget-incident" / f"{n}-4x.webp").is_file()
+                             for n in (97, 283)), "Incident public fixtures not present")
+    def test_bounded_rescue_fits_hard_animations_without_relaxing_alpha(self):
+        for position in (97, 283):
+            with self.subTest(position=position):
+                result = convert(SOURCES.parent / "budget-incident" / f"{position}-4x.webp", self.output)
+                self.assertLessEqual(result.bytes, VIDEO_BUDGET)
+                self.assertLessEqual(len(result.attempts), 5)
+                self.assertTrue(result.has_alpha)
+                self.assertGreaterEqual(result.duration_ms, 2998)
+                self.assertLessEqual(result.duration_ms, 3000)
+                self.assertEqual(result.validation, "local")
+                self.assert_clean(result.path)
+                result.path.unlink()
+
     def test_refinement_timeout_returns_first_fully_verified_file(self):
         from converter import _vp9
 

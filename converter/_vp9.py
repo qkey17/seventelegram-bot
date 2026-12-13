@@ -237,13 +237,25 @@ def choose(scratch, frame_store, plans, budget, max_attempts, ffmpeg, ffprobe, d
     for index in range(max_attempts):
         plan = plans[grid]
         rate = Fraction(plan["rate"])
+        rescue = (best is None and index == max_attempts - 1 and len(attempts) >= 4
+                  and attempts[0].bytes > 4 * budget and attempts[-1].status == "invalid_alpha"
+                  and len(primary) >= 20)
         candidate_deadline = deadline if best is None else deadline.before_cleanup(REFINEMENT_RESERVE)
         path = scratch / f"trial-{index}.webm"
         try:
-            if grid != active_grid:
+            if rescue or grid != active_grid:
                 with conversion_stage("frame_preparation"):
                     candidate_deadline.check()
-                    frames = primary if grid == 0 else frame_store[plan["indices"]]
+                    if rescue:
+                        # After a large miss and decoded alpha failure, spend the last
+                        # trial on fewer frames at a safer quantizer. Color filtering
+                        # leaves the input alpha plane intact.
+                        count = round(len(primary) * 0.6)
+                        frames = primary[(2 * np.arange(count) + 1) * len(primary) // (2 * count)]
+                        rate = Fraction(count * 1000, min(duration, MAX_DURATION_MS - 1))
+                        crf, smooth_color = 44, True
+                    else:
+                        frames = primary if grid == 0 else frame_store[plan["indices"]]
                     has_alpha = bool((frames[..., 3] < 255).any())
                     with raw.open("wb") as stream:
                         frames.tofile(stream)
@@ -278,6 +290,9 @@ def choose(scratch, frame_store, plans, budget, max_attempts, ffmpeg, ffprobe, d
             path.unlink(missing_ok=True)
             break
         attempts.append(attempt)
+        if rescue:
+            reason = "bounded_rescue" if best is not None else f"bounded_rescue_{attempt.status}"
+            break
         size = attempt.bytes
         if sampling == "444":
             if attempt.status == "over_budget" and not profile_retry and index + 1 < max_attempts:

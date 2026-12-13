@@ -143,6 +143,10 @@ class TelegramJob:
                      else str(counts["unprocessed"]))
         summary = (f"{title}\nГотово: {counts['success']}. Ошибок: {counts['failed']}. "
                    f"Отменено: {counts['cancelled']}. Не обработано: {remaining}.\n{delivery}")
+        if result.failures and result.target.kind == "set":
+            summary += "\n\n" + "\n".join(result.failures)
+            if counts["failed"] > len(result.failures):
+                summary += f"\nЕщё ошибок: {counts['failed'] - len(result.failures)}."
         try:
             await self._status(summary)
         except (TelegramError, TimeoutError):

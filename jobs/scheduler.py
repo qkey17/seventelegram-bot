@@ -17,7 +17,8 @@ from typing import AsyncContextManager, Literal
 from uuid import uuid4
 
 from converter.core import ConversionError, Options, convert
-from jobs.results import Batch, DeliveryFile, DeliveryLimit, MAX_ARCHIVE_BYTES, PART_ITEMS
+from jobs.results import (FAILURE_SAMPLE_LIMIT, Batch, DeliveryFile, DeliveryLimit, MAX_ARCHIVE_BYTES, PART_ITEMS,
+                          failure_line)
 from jobs.spool import Spool
 from seven_tv.api import Emote, SevenTVError, Target
 
@@ -98,6 +99,7 @@ class JobResult:
     sent_items: int = 0
     video_max_bytes: int = 0
     total: int | None = None
+    failures: tuple[str, ...] = ()
 
     @property
     def items(self) -> tuple[ItemResult, ...]:
@@ -124,6 +126,7 @@ class Job:
     total: int | None = None
     processed: int = 0
     counts: Counter[str] = field(default_factory=Counter)
+    failures: list[str] = field(default_factory=list)
     item: ItemResult | None = None
     sent_parts: int = 0
     sent_items: int = 0
@@ -469,7 +472,10 @@ class Scheduler:
                     if job.target.kind == "emote":
                         job.item = outcome
                     if outcome.state == "failed":
-                        batch.skipped += 1
+                        description = failure_line(job.processed, outcome.name, outcome.code)
+                        batch.skip(description)
+                        if len(job.failures) < FAILURE_SAMPLE_LIMIT:
+                            job.failures.append(description)
                     if outcome.state == "success":
                         await self._record_file(job, batch, outcome, send)
                 if job.processed == job.total:
@@ -583,7 +589,8 @@ class Scheduler:
         counts = job.counts.copy()
         counts["unprocessed"] = max(0, (job.total or 0) - job.processed)
         return JobResult(job.id, job.target, status, counts, job.reason or job.delivery_error,
-                         delivery, job.item, job.sent_parts, job.sent_items, job.video_max_bytes, job.total)
+                         delivery, job.item, job.sent_parts, job.sent_items, job.video_max_bytes, job.total,
+                         tuple(job.failures))
 
     async def _worker(self) -> None:
         while True:

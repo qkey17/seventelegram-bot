@@ -17,7 +17,7 @@ from telegram.request._requestparameter import RequestParameter
 
 from bot.handlers import INTRO, TelegramJob, about_command
 from experiments.verify_telegram_receipts import verify
-from jobs.results import Batch, DeliveryFile, entry_size
+from jobs.results import Batch, DeliveryFile, entry_size, failure_line
 from jobs.scheduler import Job, JobResult, Limits, Scheduler
 from jobs.spool import Spool
 from seven_tv.api import Target
@@ -94,6 +94,20 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         for name in ("../outside.webp", "a.webp"):
             with self.assertRaises(ValueError):
                 batch.add(DeliveryFile(path, name, 4), False)
+
+    def test_failure_examples_are_bounded_and_cannot_displace_first_file(self):
+        sample = fixture(self.directory, 1, 300)
+        reference = Batch(TARGET.id, 1, 5000)
+        self.assertTrue(reference.add(sample, False))
+        exact = 22 + entry_size("manifest.txt", len(reference.info)) + entry_size(sample.name, sample.size)
+        bounded = Batch(TARGET.id, 1, exact)
+        for index in range(1, 12):
+            bounded.skip(failure_line(index, "../unsafe/Alias", "budget_exhausted"))
+        self.assertLessEqual(len(bounded.failures), 5)
+        self.assertTrue(bounded.add(sample, False))
+        self.assertNotIn(b"../", bounded.info)
+        self.assertIn(b"11", bounded.info)
+        self.assertEqual(bounded.write(self.directory, Event()).size, exact)
 
     def test_production_limit_and_explicit_readback_limit(self):
         name = "sparse.webp"

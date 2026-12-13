@@ -1,9 +1,9 @@
 """Offline characterization of the existing adapters and archive behavior."""
 
-import asyncio
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
@@ -13,9 +13,7 @@ import main as entrypoint
 from converter import converter
 from experiments import legacy_7tv as api
 from experiments.legacy_downloader import download_file
-from jobs.results import archive_part, plan
-from jobs.scheduler import ItemResult, JobResult
-from seven_tv.api import Target
+from jobs.results import Batch, DeliveryFile
 from utils.filenames import safe_name
 
 
@@ -61,13 +59,9 @@ class BaselineTests(unittest.TestCase):
             (root / "ready.webm").write_bytes(b"sample")
             (root / "empty.webm").touch()
             (root / "notes.txt").write_text("test", encoding="utf-8")
-            target = Target("set", "01M5SXSSG9QE3YT2P21T4HVJGH")
-            result = JobResult("job", target, "cancelled", (
-                ItemResult("ready", "success", filename="ready.webm"),
-                ItemResult("empty", "unprocessed"),
-            ))
-            parts, info = plan(result, root, 5000)
-            archive = asyncio.run(archive_part(result, root, parts[0], info, 1, 1, 5000))
+            batch = Batch("01M5SXSSG9QE3YT2P21T4HVJGH", 1, 5000)
+            self.assertTrue(batch.add(DeliveryFile(root / "ready.webm", "ready.webm", 6), False))
+            archive = batch.write(root, Event())
             with ZipFile(io.BytesIO(archive.path.read_bytes())) as zipped:
                 self.assertEqual(zipped.namelist(), ["manifest.txt", "ready.webm"])
                 self.assertEqual(zipped.read("ready.webm"), b"sample")

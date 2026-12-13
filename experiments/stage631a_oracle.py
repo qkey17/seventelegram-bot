@@ -102,7 +102,7 @@ async def check(args, group):
         options = replace(conversion_settings(args.code), timeout_seconds=args.timeout)
         if options.color_sampling != "adaptive":
             raise RuntimeError("Bundled tools were not selected")
-    scheduler = Scheduler(Client(), args.work, Limits(job_seconds=55), admission=gate,
+    scheduler = Scheduler(Client(), args.work, Limits(idle_seconds=55), admission=gate,
                           options=options, convert_file=measured)
     scheduler.start()
     loop = asyncio.get_running_loop()

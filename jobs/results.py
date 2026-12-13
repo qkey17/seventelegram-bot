@@ -1,22 +1,16 @@
-"""Deterministic ZIP_STORED planning, one temporary archive per delivery."""
+"""Bounded planning and writing of independent ZIP_STORED parts."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import shutil
 from threading import Event
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
-from jobs.scheduler import JobResult, blocking
-
 MANIFEST = "manifest.txt"
-ITEM_ERRORS = {
-    "not_found": "исходник отсутствует", "no_source": "нет подходящего исходника",
-    "invalid_metadata": "ошибка данных 7TV", "invalid_media": "исходник не читается",
-    "network_error": "сетевая ошибка", "network_deadline": "истекло время загрузки",
-    "input_limit": "исходник превышает лимиты", "response_limit": "исходник слишком велик",
-    "budget_exhausted": "результат превышает лимит размера",
-}
+PART_ITEMS = 200
+MAX_ARCHIVE_BYTES = 49_000_000
+NAME = re.compile(r"[A-Za-z0-9_-]{1,60}\.(?:webp|png|webm)")
 
 
 class DeliveryLimit(Exception):
@@ -30,85 +24,78 @@ class DeliveryFile:
     size: int
 
 
-def manifest(result: JobResult) -> bytes:
-    counts = result.counts
-    lines = [f"7TG | Набор 7TV {result.target.id}",
-             f"Готово {counts['success']}, ошибок {counts['failed']}, "
-             f"отменено {counts['cancelled']}, не обработано {counts['unprocessed']}.",
-             "Список относится ко всему набору. Каждый ZIP открывается отдельно.", ""]
-    for index, item in enumerate(result.items, 1):
-        label = item.name if re.fullmatch(r"[A-Za-z0-9_-]{1,48}", item.name) else "эмоут"
-        if item.state == "success":
-            text = item.filename
-            if item.truncated:
-                text += " — первые 3 секунды"
-        else:
-            reason = (ITEM_ERRORS.get(item.code, "ошибка обработки") if item.state == "failed"
-                      else "отменено" if item.state == "cancelled" else "не обработано")
-            text = f"{label} — {reason}"
-        lines.append(f"{index:04}  {text}")
-    return ("\n".join(lines) + "\n").encode("utf-8")
-
-
 def entry_size(name: str, size: int) -> int:
     return size + 76 + 2 * len(name.encode("ascii"))
 
 
-def plan(result: JobResult, directory: Path, maximum: int) -> tuple[list[list[DeliveryFile]], bytes]:
-    files = []
-    names = set()
-    for item in result.items:
-        if item.state != "success":
-            continue
-        name = item.filename
-        if (name is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,60}\.(?:webp|png|webm)", name)
-                or name.casefold() in names):
+@dataclass
+class Batch:
+    set_id: str
+    index: int
+    maximum: int
+    files: list[DeliveryFile] = field(default_factory=list, init=False)
+    lines: list[bytes] = field(default_factory=list, init=False)
+    skipped: int = 0
+    _entries_bytes: int = field(default=0, init=False)
+
+    def _header(self) -> bytes:
+        # The count has fixed width so failures after the last success
+        # do not invalidate the computed archive size.
+        return (f"7TG | Набор 7TV {self.set_id} | Часть {self.index}\n"
+                f"Пропущено при подготовке части: {self.skipped:10}\n"
+                "Этот ZIP открывается отдельно. Номера файлов — позиции в наборе.\n\n").encode()
+
+    @property
+    def info(self) -> bytes:
+        return self._header() + b"".join(self.lines)
+
+    def full(self) -> bool:
+        return (len(self.files) == PART_ITEMS or
+                22 + entry_size(MANIFEST, len(self._header())) + self._entries_bytes == self.maximum)
+
+    def add(self, file: DeliveryFile, truncated: bool) -> bool:
+        if not NAME.fullmatch(file.name) or any(old.name.casefold() == file.name.casefold() for old in self.files):
             raise ValueError("Invalid or duplicate result filename")
-        names.add(name.casefold())
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("Invalid result path")
-        files.append(DeliveryFile(path, name, path.stat().st_size))
-    if not files or result.target.kind == "emote":
-        return ([files] if files else []), b""
-    info = manifest(result)
-    base = 22 + entry_size(MANIFEST, len(info))
-    parts = []
-    for file in files:
-        size = entry_size(file.name, file.size)
-        if base + size > maximum:
+        line = (file.name + (" — первые 3 секунды" if truncated else "") + "\n").encode()
+        added = entry_size(file.name, file.size) + len(line)
+        if (self.full() or
+                22 + entry_size(MANIFEST, len(self._header())) + self._entries_bytes + added > self.maximum):
+            return False
+        self.files.append(file)
+        self.lines.append(line)
+        self._entries_bytes += added
+        return True
+
+    def take(self):
+        part = Batch(self.set_id, self.index, self.maximum, skipped=self.skipped)
+        part.files, part.lines = self.files, self.lines
+        self.files, self.lines = [], []
+        self.index += 1
+        self.skipped = self._entries_bytes = 0
+        return part
+
+    def write(self, directory: Path, cancelled: Event) -> DeliveryFile:
+        path = directory / "delivery.zip"
+        info = self.info
+        expected = 22 + entry_size(MANIFEST, len(info)) + sum(entry_size(f.name, f.size) for f in self.files)
+        if not self.files or expected > self.maximum:
             raise DeliveryLimit
-        if not parts or used + size > maximum:
-            parts.append([])
-            used = base
-        parts[-1].append(file)
-        used += size
-    return parts, info
-
-
-def _write(path, files, info, maximum, cancelled):
-    stream = path.open("xb")
-    try:
-        with stream, ZipFile(stream, "w", compression=ZIP_STORED, allowZip64=False) as archive:
-            archive.writestr(ZipInfo(MANIFEST), info)
-            for file in files:
-                if cancelled.is_set():
-                    raise InterruptedError
-                member = ZipInfo(file.name)
-                member.file_size = file.size
-                with file.path.open("rb") as source, archive.open(member, "w") as target:
-                    shutil.copyfileobj(source, target, 65536)
-        expected = 22 + entry_size(MANIFEST, len(info)) + sum(entry_size(f.name, f.size) for f in files)
-        if path.stat().st_size != expected or expected > maximum:
-            raise DeliveryLimit
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
-
-
-async def archive_part(result, directory, files, info, index, total, maximum) -> DeliveryFile:
-    path = directory / "delivery.zip"
-    cancelled = Event()
-    await blocking(_write, path, files, info, maximum, cancelled, stop=cancelled)
-    suffix = f"-{index:03}-of-{total:03}" if total > 1 else ""
-    return DeliveryFile(path, f"{result.target.id}{suffix}.zip", path.stat().st_size)
+        stream = path.open("xb")
+        try:
+            with stream, ZipFile(stream, "w", compression=ZIP_STORED, allowZip64=False) as archive:
+                archive.writestr(ZipInfo(MANIFEST), info)
+                for file in self.files:
+                    if cancelled.is_set():
+                        raise InterruptedError
+                    if file.path.is_symlink():
+                        raise ValueError("Invalid result path")
+                    member = ZipInfo(file.name)
+                    member.file_size = file.size
+                    with file.path.open("rb") as source, archive.open(member, "w") as target:
+                        shutil.copyfileobj(source, target, 65536)
+            if path.stat().st_size != expected:
+                raise DeliveryLimit
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return DeliveryFile(path, f"{self.set_id}-part-{self.index:03}.zip", expected)

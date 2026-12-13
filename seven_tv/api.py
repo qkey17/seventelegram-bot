@@ -1,10 +1,12 @@
 """The read-only 7TV REST v3 and CDN adapter."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -14,9 +16,25 @@ from typing import Literal
 import httpx
 
 API = "https://api.7tv.app/v3"
+GRAPHQL = "https://api.7tv.app/v4/gql"
 CDN = "https://cdn.7tv.app"
 MAX_INPUT_BYTES = 12 * 1024 * 1024
-ITEM_LIMIT = 700
+PAGE_SIZE = 64
+MAX_PAGE_BYTES = 512 * 1024
+# GraphQL Int is signed 32-bit. This is a protocol bound, not a set limit.
+GRAPHQL_INT_MAX = 2**31 - 1
+SET_QUERY = """
+query SetPage($id: Id!, $page: Int!, $size: Int!) {
+  emoteSets { emoteSet(id: $id) {
+    id updatedAt
+    emotes(page: $page, perPage: $size) {
+      totalCount items { alias emote {
+        id flags { animated private } deleted images { url mime width height frameCount size }
+      } }
+    }
+  } }
+}
+"""
 ID = re.compile(r"(?:[a-fA-F0-9]{24}|[0-7][0-9A-HJKMNP-TV-Z]{25})")
 LINK = re.compile(r"https://7tv\.app/(emotes|emote-sets)/([^/?#]+)/?")
 FILE = re.compile(r"[1-4]x\.(webp|png|avif|gif)")
@@ -69,8 +87,13 @@ class Emote:
 
 
 @dataclass(frozen=True)
+class Page:
+    total: int
+    items: tuple[Emote, ...]
+
+
+@dataclass(frozen=True)
 class NetworkLimits:
-    max_elements: int = ITEM_LIMIT
     max_metadata_bytes: int = 4 * 1024 * 1024
     max_download_bytes: int = MAX_INPUT_BYTES
     connections: int = 2
@@ -80,7 +103,7 @@ class NetworkLimits:
 
     def __post_init__(self):
         bounds = (
-            (self.max_elements, 1, ITEM_LIMIT), (self.max_metadata_bytes, 1, 4 * 1024 * 1024),
+            (self.max_metadata_bytes, 1, 4 * 1024 * 1024),
             (self.max_download_bytes, 1, MAX_INPUT_BYTES), (self.connections, 1, 4), (self.retries, 0, 2),
         )
         if any(type(value) is not int or not minimum <= value <= maximum for value, minimum, maximum in bounds):
@@ -161,6 +184,37 @@ def _parse_emote(raw, byte_limit, expected=None, alias=None) -> Emote:
     return Emote(emote_id, name, animated, ranked, None if ranked else "no_source")
 
 
+def _parse_set_item(raw, byte_limit: int) -> Emote:
+    if not isinstance(raw, dict) or not isinstance(raw.get("emote"), dict):
+        return Emote(None, "emote", False, error="invalid_metadata")
+    data = raw["emote"]
+    name = _safe_label(raw.get("alias"))
+    emote_id, flags, images = data.get("id"), data.get("flags"), data.get("images")
+    if (not isinstance(emote_id, str) or not ID.fullmatch(emote_id) or not isinstance(flags, dict)
+            or type(flags.get("animated")) is not bool or type(flags.get("private")) is not bool
+            or type(data.get("deleted")) is not bool or not isinstance(images, list) or len(images) > 32):
+        return Emote(None, name, False, error="invalid_metadata")
+    animated = flags["animated"]
+    if flags["private"] or data["deleted"]:
+        return Emote(emote_id, name, animated, error="not_found")
+    prefix = f"{CDN}/emote/{emote_id}/"
+    variants = {}
+    for image in images:
+        if not isinstance(image, dict):
+            continue
+        url, mime = image.get("url"), image.get("mime")
+        if not isinstance(url, str) or not url.startswith(prefix) or not isinstance(mime, str):
+            continue
+        variant = _variant({"name": url[len(prefix):], "format": mime.removeprefix("image/").upper()
+                            if mime.startswith("image/") else "", "width": image.get("width"),
+                            "height": image.get("height"), "size": image.get("size"),
+                            "frame_count": image.get("frameCount")}, byte_limit)
+        if variant is not None:
+            variants[variant.name] = variant
+    ranked = _rank(list(variants.values()), animated)
+    return Emote(emote_id, name, animated, ranked, None if ranked else "no_source")
+
+
 def _retry_delay(value: str | None, fallback: float) -> float:
     if value:
         if len(value) <= 10 and value.isascii() and value.isdecimal():
@@ -199,24 +253,72 @@ class SevenTV:
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def fetch(self, target: Target) -> tuple[Emote, ...]:
-        endpoint = "emotes" if target.kind == "emote" else "emote-sets"
-        raw = await self._read(f"{API}/{endpoint}/{target.id}", self.limits.max_metadata_bytes)
+    @staticmethod
+    def _json(raw):
         try:
-            data = json.loads(raw)
+            return json.loads(raw)
         except (ValueError, UnicodeError, RecursionError) as exc:
             raise SevenTVError("invalid_metadata") from exc
-        byte_limit = self.limits.max_download_bytes
+
+    async def fetch(self, target: Target) -> tuple[Emote, ...]:
+        if target.kind != "emote":
+            raise ValueError("Use pages() for a set")
+        raw = await self._read(f"{API}/emotes/{target.id}", self.limits.max_metadata_bytes)
+        return (_parse_emote(self._json(raw), self.limits.max_download_bytes, expected=target.id),)
+
+    async def pages(self, target: Target) -> AsyncIterator[Page]:
         if target.kind == "emote":
-            return (_parse_emote(data, byte_limit, expected=target.id),)
-        if (not isinstance(data, dict) or not isinstance(data.get("id"), str)
-                or data["id"].lower() != target.id.lower() or not isinstance(data.get("emotes"), list)):
+            yield Page(1, await self.fetch(target))
+            return
+        seen = empty = 0
+        snapshot = previous = None
+        for page in range(1, GRAPHQL_INT_MAX + 1):
+            total, version, rows = await self._set_page(target, page)
+            if snapshot is not None and snapshot != (total, version):
+                raise SevenTVError("set_changed")
+            snapshot = total, version
+            if seen + len(rows) > total:
+                raise SevenTVError("invalid_metadata")
+            if rows:
+                # Guard a server that ignores the page argument. Store only the previous page fingerprint.
+                fingerprint = sha256(json.dumps(rows, sort_keys=True).encode()).digest()
+                if fingerprint == previous:
+                    raise SevenTVError("invalid_pagination")
+                previous = fingerprint
+                empty = 0
+            elif seen < total:
+                empty += 1
+                if empty == 3:
+                    raise SevenTVError("invalid_pagination")
+            seen += len(rows)
+            items = tuple(_parse_set_item(row, self.limits.max_download_bytes) for row in rows)
+            del rows
+            yield Page(total, items)
+            if seen == total:
+                return
+        raise SevenTVError("invalid_pagination")
+
+    async def _set_page(self, target: Target, page: int):
+        payload = {"query": SET_QUERY, "variables": {"id": target.id, "page": page, "size": PAGE_SIZE}}
+        body = self._json(await self._read(GRAPHQL, min(MAX_PAGE_BYTES, self.limits.max_metadata_bytes),
+                                           query=payload))
+        try:
+            if body.get("errors"):
+                raise SevenTVError("invalid_metadata")
+            data = body["data"]["emoteSets"]["emoteSet"]
+            if data is None:
+                raise SevenTVError("not_found")
+            if data["id"].lower() != target.id.lower():
+                raise SevenTVError("invalid_metadata")
+            version = data["updatedAt"]
+            total, rows = data["emotes"]["totalCount"], data["emotes"]["items"]
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise SevenTVError("invalid_metadata") from exc
+        if (not isinstance(version, str) or not 1 <= len(version) <= 64
+                or type(total) is not int or not 0 <= total <= GRAPHQL_INT_MAX
+                or not isinstance(rows, list) or len(rows) > PAGE_SIZE):
             raise SevenTVError("invalid_metadata")
-        items = data["emotes"]
-        if len(items) > self.limits.max_elements:
-            raise SevenTVError("set_limit")
-        return tuple(_parse_emote(item, byte_limit, alias=item.get("name") if isinstance(item, dict) else None)
-                     for item in items)
+        return total, version, rows
 
     async def download(self, emote: Emote, variant: Variant, destination: Path) -> int:
         if (emote.id is None or not ID.fullmatch(emote.id) or variant not in emote.variants
@@ -234,7 +336,7 @@ class SevenTV:
         finally:
             staging.unlink(missing_ok=True)
 
-    async def _read(self, url: str, limit: int, output: Path | None = None) -> bytes:
+    async def _read(self, url: str, limit: int, output: Path | None = None, *, query=None) -> bytes:
         parsed = httpx.URL(url)
         origin = parsed.host
         if (parsed.scheme != "https" or origin not in {"api.7tv.app", "cdn.7tv.app"}
@@ -245,7 +347,7 @@ class SevenTV:
                 for attempt in range(self.limits.retries + 1):
                     delay = 0.25 * (2 ** attempt)
                     try:
-                        async with self._stream(url, origin) as response:
+                        async with self._stream(url, origin, query) as response:
                             status = response.status_code
                             if status == 200:
                                 return await self._body(response, limit, output)
@@ -269,7 +371,7 @@ class SevenTV:
         raise AssertionError("Retry loop exhausted")
 
     @asynccontextmanager
-    async def _stream(self, url: str, origin: str):
+    async def _stream(self, url: str, origin: str, query):
         while True:
             wait = self._cooldown.get(origin, 0) - monotonic()
             if wait > 0:
@@ -279,7 +381,8 @@ class SevenTV:
                 break
             self._network_slots.release()
         try:
-            async with self._http.stream("GET", url) as response:
+            method = "GET" if query is None else "POST"
+            async with self._http.stream(method, url, json=query) as response:
                 yield response
         finally:
             self._network_slots.release()

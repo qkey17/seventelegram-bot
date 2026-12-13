@@ -1,8 +1,10 @@
 import asyncio
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -10,141 +12,115 @@ from zipfile import ZIP_STORED, ZipFile
 
 import httpx
 from telegram import InputFile
-from telegram.error import TimedOut
 from telegram.request import HTTPXRequest, RequestData
 from telegram.request._requestparameter import RequestParameter
 
 from bot.handlers import INTRO, TelegramJob, about_command
 from experiments.verify_telegram_receipts import verify
-from jobs.results import DeliveryLimit, archive_part, entry_size, manifest, plan
-from jobs.scheduler import ItemResult, Job, JobResult, Limits, Scheduler
+from jobs.results import Batch, DeliveryFile, entry_size
+from jobs.scheduler import Job, JobResult, Limits, Scheduler
 from jobs.spool import Spool
 from seven_tv.api import Target
 
 TARGET = Target("set", "01M5SXSSG9QE3YT2P21T4HVJGH")
 
 
-def fixture(directory, count, size=70):
-    items = []
-    for index in range(count):
-        name = f"{index + 1:04}-same.webp"
-        (directory / name).write_bytes(bytes([index % 256]) * size)
-        items.append(ItemResult("same", "success", filename=name, bytes=size, truncated=index == 0))
-    items.append(ItemResult("../private/path", "failed", "not_found"))
-    return JobResult("private-job", TARGET, "cancelled", tuple(items))
+def fixture(directory, index, size=70):
+    name = f"{index:04}-same.webp"
+    path = directory / name
+    path.write_bytes(bytes([index % 256]) * size)
+    return DeliveryFile(path, name, size)
 
 
 class DeliveryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_short_slot_pause_keeps_set_progress_and_persistent_wait_is_shown(self):
-        loop = asyncio.get_running_loop()
-        job = Job("unit", 1, 1, TARGET, Path("."), loop.create_future(), loop.time() + 60)
-        job.items = (None, None)
-        job.outcomes.append(ItemResult("one", "success"))
-        origin = SimpleNamespace(reply_text=AsyncMock())
-        presentation = TelegramJob(origin, 4000)
-        scheduler = Scheduler(None, Path("."))
-        scheduler._set_status(job, "waiting_conversion")
-        with patch("jobs.scheduler.RESOURCE_WAIT_NOTICE_SECONDS", 0.02), \
-                patch("bot.handlers.RESOURCE_WAIT_NOTICE_SECONDS", 0.02):
-            watcher = asyncio.create_task(scheduler._watch(job, presentation.notify))
-            try:
-                async with asyncio.timeout(1):
-                    while origin.reply_text.return_value.edit_text.await_count == 0:
-                        await asyncio.sleep(0.002)
-                self.assertEqual(origin.reply_text.call_args.args[0], "Обрабатываю набор.\nОбработано: 1 из 2.")
-                self.assertEqual(origin.reply_text.return_value.edit_text.call_args.args[0],
-                                 "Ожидаю свободные ресурсы.\nОбработано: 1 из 2.")
-            finally:
-                watcher.cancel()
-                await asyncio.gather(watcher, return_exceptions=True)
-
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
 
-    async def test_exact_boundary_and_independent_582_item_archives(self):
-        result = fixture(self.directory, 582, 120000)
-        ceiling = 19_000_000
-        parts, info = plan(result, self.directory, ceiling)
-        self.assertGreater(len(parts), 1)
-        exact = 22 + entry_size("manifest.txt", len(info)) + entry_size(parts[0][0].name, 120000)
-        self.assertEqual(len(plan(result, self.directory, exact)[0]), 582)
-        with self.assertRaises(DeliveryLimit):
-            plan(result, self.directory, exact - 1)
-        names = []
-        for index, files in enumerate(parts, 1):
-            package = await archive_part(result, self.directory, files, info, index, len(parts), ceiling)
-            self.assertEqual(package.size, 22 + entry_size("manifest.txt", len(info))
-                             + sum(entry_size(f.name, f.size) for f in files))
-            self.assertLessEqual(package.size, ceiling)
-            self.assertIn(f"-{index:03}-of-", package.name)
-            with ZipFile(package.path) as z:
-                self.assertEqual(z.read("manifest.txt"), info)
-                self.assertTrue(all(item.compress_type == ZIP_STORED for item in z.infolist()))
-                self.assertIsNone(z.testzip())
-                names.extend(z.namelist()[1:])
-            package.path.unlink()
-        self.assertEqual(names, [item.filename for item in result.items[:-1]])
-        text = info.decode()
-        self.assertIn("первые 3 секунды", text)
-        self.assertIn("исходник отсутствует", text)
-        self.assertNotIn("private", text)
+    async def test_short_slot_pause_and_explicit_transition_to_useful_work(self):
+        loop = asyncio.get_running_loop()
+        job = Job("unit", 1, 1, TARGET, Path("."), loop.create_future(), loop.time())
+        job.total, job.processed, job.counts["success"] = 2, 1, 1
+        origin = SimpleNamespace(reply_text=AsyncMock())
+        presentation = TelegramJob(origin)
+        scheduler = Scheduler(None, Path("."))
+        scheduler._set_status(job, "waiting_conversion")
+        with patch("jobs.scheduler.RESOURCE_WAIT_NOTICE_SECONDS", 0.05), \
+                patch("bot.handlers.RESOURCE_WAIT_NOTICE_SECONDS", 0.05):
+            watcher = asyncio.create_task(scheduler._watch(job, presentation.notify))
+            try:
+                editor = origin.reply_text.return_value.edit_text
+                async with asyncio.timeout(1):
+                    while editor.await_count == 0:
+                        await asyncio.sleep(0.002)
+                    self.assertIn("Обрабатываю набор.", origin.reply_text.call_args.args[0])
+                    self.assertIn("Ожидаю свободные ресурсы.", editor.call_args.args[0])
+                    self.assertIn("Обработано: 1 из 2.", editor.call_args.args[0])
+                    scheduler._set_status(job, "converting")
+                    while editor.await_count < 2:
+                        await asyncio.sleep(0.002)
+                    self.assertIn("Конвертирую эмоут.", editor.call_args.args[0])
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+    def test_exact_boundary_manifest_and_stored_contents(self):
+        file = fixture(self.directory, 1, 300)
+        batch = Batch(TARGET.id, 1, 5000, skipped=2)
+        self.assertTrue(batch.add(file, True))
+        exact = 22 + entry_size("manifest.txt", len(batch.info)) + entry_size(file.name, file.size)
+        boundary = Batch(TARGET.id, 1, exact, skipped=2)
+        self.assertTrue(boundary.add(file, True))
+        self.assertTrue(boundary.full())
+        package = boundary.write(self.directory, Event())
+        self.assertEqual(package.size, exact)
+        self.assertTrue(package.name.endswith("-part-001.zip"))
+        with ZipFile(package.path) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertTrue(all(item.compress_type == ZIP_STORED for item in archive.infolist()))
+            self.assertEqual(archive.namelist(), ["manifest.txt", file.name])
+            self.assertEqual(archive.read(file.name), file.path.read_bytes())
+            text = archive.read("manifest.txt").decode()
+            self.assertIn("первые 3 секунды", text)
+            self.assertRegex(text, r"Пропущено при подготовке части: +2")
+        self.assertFalse(Batch(TARGET.id, 1, exact - 1).add(file, True))
 
     def test_rejects_unsafe_and_duplicate_archive_members(self):
-        for names in (("../outside.webp",), ("A.webp", "a.webp")):
-            (self.directory / "A.webp").write_bytes(b"safe")
-            result = JobResult("id", TARGET, "finished", tuple(
-                ItemResult("x", "success", filename=name) for name in names))
+        batch = Batch(TARGET.id, 1, 5000)
+        path = (self.directory / "A.webp")
+        path.write_bytes(b"safe")
+        self.assertTrue(batch.add(DeliveryFile(path, "A.webp", 4), False))
+        for name in ("../outside.webp", "a.webp"):
             with self.assertRaises(ValueError):
-                plan(result, self.directory, 5000)
+                batch.add(DeliveryFile(path, name, 4), False)
 
     def test_production_limit_and_explicit_readback_limit(self):
-        result = fixture(self.directory, 1)
-        item = result.items[0]
-        overhead = 22 + entry_size("manifest.txt", len(manifest(result))) + entry_size(item.filename, 0)
+        name = "sparse.webp"
+        path = self.directory / name
+        batch = Batch(TARGET.id, 1, 49_000_000)
+        self.assertTrue(batch.add(DeliveryFile(path, name, 1), False))
+        overhead = 22 + entry_size("manifest.txt", len(batch.info)) + entry_size(name, 0)
         self.assertEqual(Limits().max_archive_bytes, 49_000_000)
         self.assertEqual(Limits(max_archive_bytes=19_000_000).max_archive_bytes, 19_000_000)
-        with (self.directory / item.filename).open("r+b") as stream:
-            stream.truncate(49_000_000 - overhead)
-        self.assertEqual(len(plan(result, self.directory, Limits().max_archive_bytes)[0]), 1)
-        with self.assertRaises(DeliveryLimit):
-            plan(result, self.directory, 19_000_000)
-        with (self.directory / item.filename).open("r+b") as stream:
-            stream.truncate(49_000_001 - overhead)
-        with self.assertRaises(DeliveryLimit):
-            plan(result, self.directory, Limits().max_archive_bytes)
+        exact = DeliveryFile(path, name, 49_000_000 - overhead)
+        with path.open("wb") as stream:
+            stream.truncate(exact.size)
+        boundary = Batch(TARGET.id, 1, Limits().max_archive_bytes)
+        self.assertTrue(boundary.add(exact, False))
+        self.assertEqual(boundary.write(self.directory, Event()).size, 49_000_000)
+        self.assertFalse(Batch(TARGET.id, 1, 19_000_000).add(exact, False))
+        above = DeliveryFile(path, name, exact.size + 1)
+        self.assertFalse(Batch(TARGET.id, 1, Limits().max_archive_bytes).add(above, False))
 
-    async def test_partial_upload_stops_without_repeating_and_releases_first_part(self):
-        result = fixture(self.directory, 3, 300)
-        limit = 22 + entry_size("manifest.txt", len(manifest(result))) + entry_size("0001-same.webp", 300)
-        message = SimpleNamespace(
-            reply_text=AsyncMock(return_value=SimpleNamespace(edit_text=AsyncMock())),
-            reply_document=AsyncMock(side_effect=[None, TimedOut()]),
-        )
-        job = TelegramJob(message, limit)
-        self.assertEqual(await job.deliver(result, self.directory), "partial")
-        self.assertEqual(message.reply_document.await_count, 2)
-        self.assertFalse((self.directory / "0001-same.webp").exists())
-        self.assertFalse((self.directory / "delivery.zip").exists())
-        self.assertIn("Подтверждена отправка: 1 из 3", job.last_text)
-
-    async def test_no_file_and_send_deadline(self):
-        message = SimpleNamespace(reply_text=AsyncMock(return_value=SimpleNamespace(edit_text=AsyncMock())),
-                                  reply_document=AsyncMock(side_effect=lambda *a, **kw: None))
-        job = TelegramJob(message, 2000, seconds=0.05)
-        empty = JobResult("id", TARGET, "cancelled", (ItemResult("x", "unprocessed"),))
-        self.assertEqual(await job.deliver(empty, self.directory), "no_files")
+    async def test_no_file_summary(self):
+        message = SimpleNamespace(reply_text=AsyncMock(), reply_document=AsyncMock())
+        job = TelegramJob(message)
+        empty = JobResult("id", TARGET, "cancelled", Counter(unprocessed=1), total=1)
+        await job.finish(empty)
         message.reply_document.assert_not_called()
-        self.assertIn("Готовых файлов нет", job.last_text)
-
-        async def slow(*args, **kwargs):
-            await asyncio.sleep(5)
-
-        message.reply_document.side_effect = slow
-        self.assertEqual(await job.deliver(fixture(self.directory, 1), self.directory), "delivery_error")
-        self.assertFalse((self.directory / "delivery.zip").exists())
-        self.assertIn("0 из 1", job.last_text)
+        self.assertIn("Не обработано: 1", job.last_text)
+        self.assertIn("Отправлено частей: 0.", job.last_text)
 
     async def test_intro(self):
         update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=AsyncMock()))
@@ -157,9 +133,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         (self.directory / "result.webp").write_bytes(data)
         origin = SimpleNamespace(reply_text=AsyncMock(), reply_document=AsyncMock(
             return_value=SimpleNamespace(document=SimpleNamespace(file_id="offline-file"))))
-        item = ItemResult("result", "success", filename="result.webp")
-        result = JobResult("local", Target("emote", TARGET.id), "finished", (item,))
-        self.assertEqual(await TelegramJob(origin, 2000, receipts=path).deliver(result, self.directory), "sent")
+        await TelegramJob(origin, receipts=path).send(DeliveryFile(self.directory / "result.webp",
+                                                                  "result.webp", len(data)), None, False)
         self.assertEqual(json.loads(path.read_text())["sha256"], hashlib.sha256(data).hexdigest())
 
         async def download(target):

@@ -6,12 +6,6 @@ from telegram.ext import ApplicationHandlerStop
 
 from bot.access import AccessPolicy
 from jobs.traffic import Traffic, TrafficLimits
-from seven_tv.api import Target
-
-
-ONE = Target("emote", "01HFBXR8GG0003CV8WEE0DKACP")
-OTHER = Target("emote", "01G6REDHHR00068806HB3KD81P")
-SET = Target("set", "01GBR7BNWR0003SYPQPW4C8XPC")
 
 
 class TrafficTests(unittest.TestCase):
@@ -21,28 +15,27 @@ class TrafficTests(unittest.TestCase):
     def policy(self, **values):
         return Traffic(replace(TrafficLimits(), **values), lambda: self.now)
 
-    def test_cancel_does_not_refund_submission_or_set_cooldown(self):
+    def test_only_repeated_rapid_cancellations_trigger_start_limit(self):
         gate = self.policy()
-        self.assertIsNone(gate.submit(7, SET, 0))
-        self.now = 15
-        # Active set count already returned to zero on cancellation.
-        self.assertEqual(gate.submit(7, SET, 0), "repeat_limited")
-        self.assertEqual(gate.submit(7, ONE, 0), "rate_limited")
-        self.now = 70
-        self.assertIsNone(gate.submit(7, ONE, 0))
-        self.now = 230
-        self.assertEqual(gate.submit(7, SET, 0), "rate_limited")
-        self.now = 301
-        self.assertIsNone(gate.submit(7, SET, 0))
+        for _ in range(12):
+            self.assertTrue(gate.allows_start(7))
+            gate.cancelled(7, 30)
+        for _ in range(4):
+            self.assertTrue(gate.allows_start(7))
+            gate.cancelled(7, 1)
+        self.assertFalse(gate.allows_start(7))
+        self.assertTrue(gate.allows_start(8))
+        self.now = 30
+        self.assertTrue(gate.allows_start(7))
 
-    def test_queue_flood_by_multiple_actors_and_reserved_set_slots(self):
-        gate = self.policy(starts_burst=2, active_sets=1)
-        self.assertEqual(gate.submit(1, SET, 1), "sets_busy")
-        self.assertIsNone(gate.submit(1, SET, 0))
-        self.assertIsNone(gate.submit(2, OTHER, 1))
-        self.assertEqual(gate.submit(3, ONE, 1), "queue_full")
-        self.now = 12
-        self.assertIsNone(gate.submit(3, ONE, 1))
+    def test_cancel_identity_memory_is_bounded(self):
+        gate = self.policy(users=2)
+        for owner in range(10):
+            gate.cancelled(owner, 1)
+        self.assertEqual(len(gate.rapid_cancels), 2)
+        self.assertFalse(gate.allows_start(3))
+        self.now = 121
+        self.assertTrue(gate.allows_start(3))
 
     def test_bounded_identity_tables_and_separate_callback_capacity(self):
         gate = self.policy(users=2, updates_per_user=2)
@@ -57,7 +50,7 @@ class TrafficTests(unittest.TestCase):
         self.assertLessEqual(len(gate.incoming), 2)
 
     def test_invalid_configuration(self):
-        for settings in ({"users": 0}, {"start_seconds": float("nan")}, {"active_sets": 500}):
+        for settings in ({"users": 0}, {"rapid_cancel_refill_seconds": float("nan")}, {"rapid_cancel_burst": 500}):
             with self.assertRaises(ValueError):
                 self.policy(**settings)
 

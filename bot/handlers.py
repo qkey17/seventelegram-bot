@@ -11,7 +11,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Upda
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
-from jobs.results import DeliveryLimit, archive_part, plan
+from jobs.results import DeliveryFile
 from jobs.scheduler import RESOURCE_WAIT_NOTICE_SECONDS, Job, JobResult, SubmissionError, blocking
 from seven_tv.api import parse_link
 
@@ -26,24 +26,21 @@ STATUSES = {
     "downloading": "Скачиваю эмоут",
     "waiting_conversion": "Ожидаю свободные ресурсы",
     "converting": "Конвертирую эмоут",
-    "waiting_delivery": "Результаты готовы. Ожидаю отправку",
-    "delivery_expired": "Срок отправки истёк",
 }
 SUBMISSION_MESSAGES = {
     "owner_busy": "У вас уже есть незавершённое задание.",
     "queue_full": "Очередь занята. Попробуйте немного позже.",
     "storage_error": "Не удалось создать временный каталог.",
     "unavailable": "Обработка сейчас недоступна.",
-    "rate_limited": "Вы недавно создали задание. Попробуйте немного позже.",
-    "repeat_limited": "Эта ссылка недавно обрабатывалась. Попробуйте немного позже.",
-    "sets_busy": "Достигнут временный предел обработки наборов. Попробуйте позже.",
+    "rapid_cancel_limit": "Было слишком много быстрых отмен подряд. Попробуйте немного позже.",
 }
 JOB_ERRORS = {
-    "disk_limit": "Набор превышает доступный дисковый бюджет.",
-    "set_limit": "В наборе слишком много элементов.",
+    "disk_limit": "Недостаточно временного места для обработки.",
     "not_found": "7TV не нашёл указанную ссылку.",
     "invalid_metadata": "7TV вернул неподдерживаемые сведения.",
-    "deadline": "Истекло время обработки задания.",
+    "invalid_pagination": "Не удалось дочитать набор из 7TV.",
+    "set_changed": "Набор изменился во время обработки.",
+    "idle_timeout": "Обработка остановлена из-за длительного отсутствия прогресса.",
     "storage_error": "Обработка остановлена из-за ошибки временного хранилища.",
     "resource_unavailable": "Обработка сейчас недоступна.",
 }
@@ -65,111 +62,93 @@ def _receipt(path, record):
 
 
 class TelegramJob:
-    def __init__(self, message, archive_limit: int, seconds=600, receipts=None):
+    def __init__(self, message, receipts=None):
         self.origin = message
         self.status_message = None
         self.last_text = None
-        self.archive_limit = archive_limit
-        self.seconds = seconds
+        self.last_markup = None
         self.receipts = receipts
 
     async def _status(self, text, markup=None) -> None:
+        if text == self.last_text and markup == self.last_markup:
+            return
         if self.status_message is None:
             self.status_message = await self.origin.reply_text(text, reply_markup=markup)
         else:
             await self.status_message.edit_text(text, reply_markup=markup)
-        self.last_text = text
+        self.last_text, self.last_markup = text, markup
 
     async def notify(self, job: Job) -> None:
-        state = ("Отмена запрошена" if job.stopped.is_set() and not job.processing_done.is_set()
-                 else STATUSES.get(job.status, "Обрабатываю"))
-        if (job.status == "waiting_conversion" and not job.stopped.is_set()
-                and asyncio.get_running_loop().time() - job.status_since < RESOURCE_WAIT_NOTICE_SECONDS):
-            state = "Обрабатываю набор" if job.target.kind == "set" else "Обрабатываю эмоут"
-        text = f"{state}.\nОбработано: {len(job.outcomes)} из {len(job.items)}." if job.items else f"{state}."
+        if job.stopped.is_set() and not job.processing_done.is_set():
+            state = "Отмена запрошена" if job.reason == "cancelled" else "Завершаю обработку"
+        elif job.status in {"complete", "delivery_backpressure"}:
+            if job.delivery_state == "sending":
+                state = "Отправляю результаты"
+            elif job.delivery_state:
+                state = "Результаты готовы. Ожидаю отправку"
+            else:
+                state = "Готовлю результаты к отправке"
+        else:
+            state = STATUSES.get(job.status, "Обрабатываю")
+            if job.status == "metadata" and job.processed:
+                state = "Получаю следующую часть набора из 7TV"
+            if (job.status == "waiting_conversion"
+                    and asyncio.get_running_loop().time() - job.status_since < RESOURCE_WAIT_NOTICE_SECONDS):
+                state = "Обрабатываю набор" if job.target.kind == "set" else "Обрабатываю эмоут"
+        text = f"{state}."
+        if job.target.kind == "set" and job.total is not None:
+            text += (f"\nОбработано: {job.processed} из {job.total}. "
+                     f"Готово: {job.counts['success']}. Ошибок: {job.counts['failed']}."
+                     f"\nОтправлено частей: {job.sent_parts}.")
+            if job.delivery_state == "sending" and job.status not in {"complete", "delivery_backpressure"}:
+                text += " Отправляю часть."
         markup = None if job.stopped.is_set() or job.processing_done.is_set() else InlineKeyboardMarkup([[
             InlineKeyboardButton("Отменить", callback_data=f"{CANCEL_PREFIX}{job.id}")
         ]])
-        if text != self.last_text:
-            await self._status(text, markup)
+        await self._status(text, markup)
 
-    async def deliver(self, result: JobResult, directory: Path) -> str:
-        sent = total = 0
-        state = "no_files"
-        try:
-            async with asyncio.timeout(self.seconds):
-                parts, info = await blocking(plan, result, directory, self.archive_limit)
-                total = len(parts)
-                if total:
-                    try:
-                        async with asyncio.timeout(4):
-                            await self._status("Отправляю результаты.")
-                    except (TelegramError, TimeoutError):
-                        pass
-                for index, files in enumerate(parts, 1):
-                    bundled = result.target.kind == "set"
-                    file = (await archive_part(result, directory, files, info, index, total, self.archive_limit)
-                            if bundled else files[0])
-                    try:
-                        digest = await blocking(_digest, file.path) if self.receipts else None
-                        caption = (f"Часть {index} из {total}." if total > 1 else
-                                   "Анимация сокращена до первых трёх секунд."
-                                   if not bundled and any(item.truncated for item in result.items) else None)
-                        with file.path.open("rb") as stream:
-                            document = InputFile(stream, filename=file.name, read_file_handle=False)
-                            reply = await self.origin.reply_document(document, caption=caption,
-                                                                     disable_content_type_detection=True, connect_timeout=8,
-                                                                     read_timeout=30, write_timeout=60, pool_timeout=5)
-                        sent += 1
-                        if self.receipts:
-                            try:
-                                await blocking(_receipt, self.receipts, {"name": file.name, "size": file.size,
-                                               "sha256": digest, "file_id": reply.document.file_id})
-                            except (AttributeError, OSError):
-                                LOG.warning("Telegram acceptance receipt was not recorded")
-                        if bundled:
-                            for original in files:
-                                original.path.unlink()
-                    finally:
-                        if bundled:
-                            file.path.unlink(missing_ok=True)
-                state = "sent" if total else "no_files"
-        except DeliveryLimit:
-            state = "archive_limit"
-        except (TelegramError, TimeoutError, OSError, ValueError):
-            state = "delivery_error"
-        counts = result.counts
+    async def send(self, file: DeliveryFile, part: int | None, truncated: bool) -> None:
+        digest = await blocking(_digest, file.path) if self.receipts else None
+        caption = (f"Часть {part}." if part is not None else
+                   "Анимация сокращена до первых трёх секунд." if truncated else None)
+        with file.path.open("rb") as stream:
+            document = InputFile(stream, filename=file.name, read_file_handle=False)
+            reply = await self.origin.reply_document(document, caption=caption, disable_content_type_detection=True,
+                                                      connect_timeout=8, read_timeout=30, write_timeout=60,
+                                                      pool_timeout=5)
+        if self.receipts:
+            try:
+                await blocking(_receipt, self.receipts, {"name": file.name, "size": file.size,
+                               "sha256": digest, "file_id": reply.document.file_id})
+            except (AttributeError, OSError):
+                LOG.warning("Telegram acceptance receipt was not recorded")
+
+    async def finish(self, result: JobResult) -> None:
         if result.status == "cancelled":
             title = JOB_ERRORS.get(result.code, "Задание отменено.")
         elif result.status == "failed":
-            title = JOB_ERRORS.get(result.code, "Не удалось получить или подготовить данные 7TV.")
+            title = JOB_ERRORS.get(result.code, "Обработка завершилась с ошибкой.")
         else:
             title = "Обработка завершена."
-        if state == "archive_limit":
-            delivery = "\nОдин из файлов с манифестом превышает предел размера архива."
-        elif sent < total:
-            delivery = f"\nПодтверждена отправка: {sent} из {total}. Следующая отправка не подтверждена."
-        elif total:
-            delivery = f"\nОтправлено: {sent} из {total}."
-        elif state == "delivery_error":
-            delivery = "\nНе удалось подготовить файлы к отправке."
+        counts = result.counts
+        if result.target.kind == "set":
+            delivery = f"Отправлено частей: {result.sent_parts}. Эмоутов: {result.sent_items}."
         else:
-            delivery = "\nГотовых файлов нет."
-        summary = (f"{title}\nГотово: {counts['success']}. Ошибок: {counts['failed']}."
-                   f"\nОтменено: {counts['cancelled']}. Не обработано: {counts['unprocessed']}.{delivery}")
+            delivery = "Документ отправлен." if result.sent_parts else "Файл не отправлен."
+        if result.delivery in {"partial", "delivery_error", "expired"}:
+            delivery += " Следующая отправка не подтверждена."
+        if result.code == "archive_limit":
+            delivery += " Один из файлов превышает предел размера ZIP."
+        remaining = ("неизвестно" if result.target.kind == "set" and result.total is None
+                     else str(counts["unprocessed"]))
+        summary = (f"{title}\nГотово: {counts['success']}. Ошибок: {counts['failed']}. "
+                   f"Отменено: {counts['cancelled']}. Не обработано: {remaining}.\n{delivery}")
         try:
-            async with asyncio.timeout(4):
-                await self._status(summary)
+            await self._status(summary)
         except (TelegramError, TimeoutError):
-            # A status edit failure after a successful upload must not
-            # reclassify the document as undelivered.
             pass
-        outcome = "partial" if 0 < sent < total else "sent" if sent and sent == total else state
-        video_bytes = max((item.bytes for item in result.items if item.format == "webm" and item.state == "success"),
-                          default=0) if outcome == "sent" else 0
         LOG.info("telegram_delivery kind=%s status=%s outcome=%s documents=%d video_max_bytes=%d",
-                 result.target.kind, result.status, outcome, sent, video_bytes)
-        return outcome
+                 result.target.kind, result.status, result.delivery, result.sent_parts, result.video_max_bytes)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -184,11 +163,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     scheduler = context.application.bot_data[SCHEDULER_KEY]
     settings = context.application.bot_data.get("settings")
-    presenter = TelegramJob(message, scheduler.limits.max_archive_bytes, scheduler.limits.result_seconds,
-                            settings.receipts if settings else None)
+    presenter = TelegramJob(message, settings.receipts if settings else None)
     try:
-        scheduler.submit(user.id, chat.id, target, notify=presenter.notify, deliver=presenter.deliver,
-                         delivery_grace=5)
+        scheduler.submit(user.id, chat.id, target, notify=presenter.notify, send=presenter.send,
+                         finish=presenter.finish)
     except SubmissionError as exc:
         await message.reply_text(SUBMISSION_MESSAGES.get(str(exc), "Задание не принято."))
 

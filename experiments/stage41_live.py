@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bot.handlers import CANCEL_PATTERN, SCHEDULER_KEY, about_command, handle_cancel, handle_message
 from jobs.scheduler import Limits, Scheduler
 from converter.core import Options
-from seven_tv.api import SevenTV
+from seven_tv.api import Page, SevenTV
 from verify_telegram_receipts import send_fixture
 
 
@@ -113,10 +113,14 @@ class AcceptanceScheduler(Scheduler):
 
 
 class SampleClient(SevenTV):
-    async def fetch(self, target):
-        result = await super().fetch(target)
-        # Make the owner's cancellation trial safe even if no cancellation arrives.
-        return result[:8] if target.kind == "set" else result
+    async def pages(self, target):
+        from contextlib import aclosing
+
+        async with aclosing(super().pages(target)) as pages:
+            page = await anext(pages)
+            # Bound the test even if the owner does not press Cancel.
+            items = page.items[:8]
+            yield Page(len(items), items)
 
 
 async def run(args):

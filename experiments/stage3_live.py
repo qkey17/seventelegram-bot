@@ -1,4 +1,4 @@
-"""Read the provided public 7TV links and convert four selected emotes."""
+"""Read public 7TV metadata and convert selected real emotes without Telegram."""
 
 import argparse
 import asyncio
@@ -8,11 +8,12 @@ import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fetch_samples import EMOTE, SET
-from jobs.scheduler import JobResult, Scheduler
-from seven_tv.api import SevenTV, Target, parse_link
+from jobs.scheduler import Scheduler
+from seven_tv.api import Page, SevenTV, Target, parse_link
 
 SELECTION = {
     "MaelleW": "01JWGARJEEVEWNW5HVX45N8D6X",
@@ -21,39 +22,79 @@ SELECTION = {
 }
 
 
+class SampleClient(SevenTV):
+    selected_set_items = None
+
+    def pages(self, target):
+        if target.kind == "set" and self.selected_set_items is not None:
+            return self.sampled_set()
+        return super().pages(target)
+
+    async def sampled_set(self):
+        items = tuple(self.selected_set_items.values())
+        yield Page(len(items), items)
+
+
 async def check() -> dict:
     set_target = parse_link(f"https://7tv.app/emote-sets/{SET}")
     single = parse_link(f"https://7tv.app/emotes/{EMOTE}")
     assert set_target is not None and single is not None
     with TemporaryDirectory() as storage:
-        client = SevenTV()
+        client = SampleClient()
         scheduler = Scheduler(client, Path(storage))
         scheduler.start()
         outputs = {}
         try:
-            entries = await client.fetch(set_target)
-            members = {item.id: item for item in entries if item.id is not None}
-            if not all(key in members for key in SELECTION.values()):
+            members = set()
+            count = usable = pages = 0
+            selected = set(SELECTION.values())
+            members_with_sources = {}
+            async for page in client.pages(set_target):
+                pages += 1
+                count += len(page.items)
+                usable += sum(item.error is None for item in page.items)
+                members.update(item.id for item in page.items if item.id in selected)
+                for item in page.items:
+                    if item.error is None:
+                        members_with_sources.setdefault(item.animated, item)
+            if selected != members:
                 raise RuntimeError("The live set membership differs from the reviewed sample.")
 
-            async def deliver(result: JobResult, directory: Path) -> str:
-                for item in result.items:
-                    if item.filename is not None:
-                        content = (directory / item.filename).read_bytes()
-                        outputs[result.target.id] = {
-                            **asdict(item), "sha256": hashlib.sha256(content).hexdigest(),
-                            "output_verified": len(content) == item.bytes,
-                        }
-                return "checked_locally"
+            def callbacks(target):
+                async def send(file, *_):
+                    content = file.path.read_bytes()
+                    outputs[target.id] = {"sha256": hashlib.sha256(content).hexdigest(),
+                                          "output_verified": len(content) == file.size}
 
-            jobs = [scheduler.submit(i, i, target, deliver=deliver) for i, target in enumerate((
+                async def finish(result):
+                    if result.item is not None and target.id in outputs:
+                        outputs[target.id].update(asdict(result.item))
+
+                return {"send": send, "finish": finish}
+
+            jobs = [scheduler.submit(i, i, target, **callbacks(target)) for i, target in enumerate((
                 single, *(Target("emote", id_) for id_ in SELECTION.values())
             ), 1)]
             results = await asyncio.gather(*(job.wait() for job in jobs))
             if len(outputs) != 4 or any(result.counts["success"] != 1 for result in results):
                 raise RuntimeError(f"One or more sample conversions failed: {results}")
-            return {"set_count": len(entries), "usable_metadata": sum(item.error is None for item in entries),
-                    "set_id": SET, "sample_conversions": outputs, "telegram": "not contacted"}
+            package_members = []
+
+            async def send_zip(file, part, _truncated):
+                assert part == 1
+                with ZipFile(file.path) as archive:
+                    assert archive.testzip() is None
+                    package_members.extend({"name": info.filename, "bytes": info.file_size}
+                                           for info in archive.infolist() if info.filename != "manifest.txt")
+
+            client.selected_set_items = members_with_sources
+            result = await scheduler.submit(1, 1, set_target, send=send_zip).wait()
+            if (result.sent_parts != 1 or result.sent_items != 2
+                    or sorted(Path(row["name"]).suffix for row in package_members) != [".webm", ".webp"]):
+                raise RuntimeError(f"The paginated metadata did not produce a verified sample ZIP: {result}")
+            return {"set_count": count, "set_pages": pages, "usable_metadata": usable,
+                    "set_id": SET, "sample_conversions": outputs, "set_sample_zip": package_members,
+                    "telegram": "not contacted"}
         finally:
             await scheduler.close()
 

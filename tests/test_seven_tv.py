@@ -8,7 +8,8 @@ import unittest
 
 import httpx
 
-from seven_tv.api import Emote, NetworkLimits, SevenTV, SevenTVError, Target, Variant, parse_link
+from seven_tv.api import (MAX_PAGE_BYTES, PAGE_SIZE, Emote, NetworkLimits, SevenTV, SevenTVError,
+                           Target, Variant, parse_link)
 
 EMOTE = "01G6REDHHR00068806HB3KD81P"
 SET = "01M5SXSSG9QE3YT2P21T4HVJGH"
@@ -42,6 +43,18 @@ def variant(name="4x.webp", width=128, frames=2, size=5000):
 def emote(files, *, animated=True, id_=EMOTE, name="sample"):
     return {"id": id_, "name": name, "animated": animated,
             "host": {"url": f"//cdn.7tv.app/emote/{id_}", "files": files}}
+
+
+def gql_item(alias, *, private=False, host="cdn.7tv.app"):
+    return {"alias": alias, "emote": {"id": EMOTE, "deleted": False,
+            "flags": {"animated": True, "private": private},
+            "images": [{"url": f"https://{host}/emote/{EMOTE}/4x.webp", "mime": "image/webp",
+                        "width": 128, "height": 128, "size": 5000, "frameCount": 2}]}}
+
+
+def gql_response(rows, total, version="set-version"):
+    return response({"data": {"emoteSets": {"emoteSet": {
+        "id": SET, "updatedAt": version, "emotes": {"items": rows, "totalCount": total}}}}})
 
 
 class LinkTests(unittest.TestCase):
@@ -84,25 +97,69 @@ class SevenTVTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([file.name for file in item.variants], ["4x.webp", "3x.png"])
 
     async def test_invalid_member_is_preserved_as_a_failure(self):
-        bad = emote([variant()])
-        bad["host"]["url"] = f"https://example.invalid/emote/{EMOTE}"
-        valid = emote([variant("../4x.webp"), variant("4x.webp")], name="../sample")
-        client = self.client(lambda req: response({"id": SET, "emotes": [
-            {"name": "alias", "data": valid}, {"data": bad}, "invalid entry"
-        ]}))
-        good, unknown, malformed = await client.fetch(Target("set", SET))
+        valid = gql_item("alias")
+        bad = gql_item("../path", host="example.invalid")
+        client = self.client(lambda req: gql_response([valid, bad, "invalid entry", gql_item("private", private=True)],
+                                                       4))
+        pages = [page async for page in client.pages(Target("set", SET))]
+        good, unknown, malformed, private = pages[0].items
         self.assertEqual(good.name, "alias")
         self.assertEqual([item.name for item in good.variants], ["4x.webp"])
-        self.assertEqual(unknown.error, "invalid_metadata")
+        self.assertEqual(unknown.error, "no_source")
         self.assertEqual(malformed.error, "invalid_metadata")
+        self.assertEqual(private.error, "not_found")
 
-    async def test_type_and_set_count_are_checked(self):
-        for payload, code in (({"id": SET, "emotes": [1, 2, 3]}, "set_limit"),
-                              ({"id": SET, "emotes": {}}, "invalid_metadata")):
-            client = self.client(lambda req: response(payload), max_elements=2)
+    async def test_page_shape_is_bounded(self):
+        for items, total in (([None] * (PAGE_SIZE + 1), 100000),
+                             ({}, 0), ([], True), ([None], 0)):
+            client = self.client(lambda req: gql_response(items, total))
             with self.assertRaises(SevenTVError) as exc:
-                await client.fetch(Target("set", SET))
-            self.assertEqual(exc.exception.code, code)
+                await anext(client.pages(Target("set", SET)))
+            self.assertEqual(exc.exception.code, "invalid_metadata")
+
+    async def test_set_page_enforces_its_own_byte_limit_and_closes_stream(self):
+        body = Body(b"x" * (MAX_PAGE_BYTES + 1))
+        client = self.client(lambda req: httpx.Response(200, stream=body))
+        with self.assertRaises(SevenTVError) as error:
+            await anext(client.pages(Target("set", SET)))
+        self.assertEqual(error.exception.code, "response_limit")
+        self.assertTrue(body.closed)
+
+    async def test_pages_are_lazy_and_count_available_entries(self):
+        requests = []
+
+        def handler(req):
+            self.assertEqual((req.method, str(req.url)), ("POST", "https://api.7tv.app/v4/gql"))
+            variables = json.loads(req.content)["variables"]
+            requests.append(variables["page"])
+            self.assertEqual((variables["id"], variables["size"]), (SET, PAGE_SIZE))
+            return gql_response([gql_item("first")] if requests[-1] == 1 else
+                                [] if requests[-1] == 2 else [gql_item("last")], 2)
+
+        client = self.client(handler)
+        pages = client.pages(Target("set", SET))
+        self.assertEqual((await anext(pages)).items[0].name, "first")
+        self.assertEqual(requests, [1])
+        self.assertFalse((await anext(pages)).items)
+        self.assertEqual((await anext(pages)).items[0].name, "last")
+        self.assertIsNone(await anext(pages, None))
+        self.assertEqual(requests, [1, 2, 3])
+
+    async def test_aborts_empty_repeated_and_edited_pagination(self):
+        for kind in ("empty", "same", "edited"):
+            calls = []
+
+            def handler(req):
+                calls.append(req)
+                return gql_response([] if kind == "empty" else [gql_item("same")], 100000,
+                                    str(len(calls)) if kind == "edited" else "v1")
+
+            client = self.client(handler)
+            with self.assertRaises(SevenTVError) as error:
+                async for _ in client.pages(Target("set", SET)):
+                    pass
+            self.assertEqual(error.exception.code, "set_changed" if kind == "edited" else "invalid_pagination")
+            self.assertEqual(len(calls), 3 if kind == "empty" else 2)
 
     async def test_redirect_is_never_followed(self):
         paths = []

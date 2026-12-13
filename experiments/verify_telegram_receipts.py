@@ -9,15 +9,15 @@ from pathlib import Path
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 
 from telegram import Bot
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bot.handlers import TelegramJob
-from jobs.results import entry_size, manifest
-from jobs.scheduler import ItemResult, JobResult
-from seven_tv.api import Target
+from jobs.results import Batch, DeliveryFile
+from jobs.scheduler import blocking
 
 DOWNLOAD_LIMIT = 20_000_000
 
@@ -62,13 +62,9 @@ async def send_fixture(path: Path, token: str, chat_id: int) -> bool:
             name = f"{index:04}-{original.name}"
             shutil.copyfile(original, directory / name)
             size = original.stat().st_size
-            rows.append(ItemResult(original.stem, "success", filename=name, bytes=size, format=original.suffix[1:]))
+            rows.append(DeliveryFile(directory / name, name, size))
         if len(rows) < 2:
             raise ValueError("Missing acceptance media")
-        result = JobResult("acceptance", Target("set", "000000000000000000000000"), "finished", tuple(rows))
-        maximum = 22 + entry_size("manifest.txt", len(manifest(result))) + max(
-            entry_size(item.filename, item.bytes) for item in rows
-        )
         async with Bot(token) as bot:
             async def text(message, **kwargs):
                 return await bot.send_message(chat_id, message, **kwargs)
@@ -77,7 +73,18 @@ async def send_fixture(path: Path, token: str, chat_id: int) -> bool:
                 return await bot.send_document(chat_id, upload, **kwargs)
 
             origin = SimpleNamespace(reply_text=text, reply_document=document)
-            return await TelegramJob(origin, maximum, receipts=path).deliver(result, directory) == "sent"
+            presenter = TelegramJob(origin, receipts=path)
+            for part, file in enumerate(rows, 1):
+                batch = Batch("000000000000000000000000", part, 19_000_000)
+                if not batch.add(file, False):
+                    raise ValueError("Acceptance fixture exceeds the readback limit")
+                stop = Event()
+                package = await blocking(batch.write, directory, stop, stop=stop)
+                try:
+                    await presenter.send(package, part, False)
+                finally:
+                    package.path.unlink()
+            return True
 
 
 def main() -> int:

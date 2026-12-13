@@ -26,7 +26,7 @@ from converter._process import media_slot_fd
 from converter.core import convert
 from jobs.resource_slot import LOCK_PATH, SlotSettings
 from jobs.scheduler import Scheduler, blocking
-from seven_tv.api import Emote, Target, Variant
+from seven_tv.api import Emote, Page, Target, Variant
 
 MIB = 1024**2
 START_MEM = 350 * MIB
@@ -237,13 +237,12 @@ async def benchmark(work, cg):
         return result
 
     class LocalClient:
-        async def fetch(self, target):
+        async def pages(self, target):
             filename, _, animated = current
             source = SOURCES / filename
             extension = source.suffix[1:]
-            return (Emote(target.id, filename, animated,
-                          (Variant(f"4x.{extension}", extension, 100, 100, 2 if animated else 1,
-                                   source.stat().st_size),)),)
+            variant = Variant(f"4x.{extension}", extension, 100, 100, 2 if animated else 1, source.stat().st_size)
+            yield Page(1, (Emote(target.id, filename, animated, (variant,)),))
 
         async def download(self, emote, variant, target):
             await blocking(shutil.copyfile, SOURCES / current[0], target)
@@ -255,13 +254,9 @@ async def benchmark(work, cg):
         if job is not None:
             scheduler.cancel(job.id, job.owner, job.chat)
 
-    async def deliver(result, directory):
-        [item] = result.items
-        if item.state == "success":
-            with (directory / item.filename).open("rb") as stream:
-                timing["output_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-            return "checked"
-        return "failed"
+    async def send(file, *_):
+        with file.path.open("rb") as stream:
+            timing["output_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
 
     with TemporaryDirectory(dir=work, prefix="benchmark-") as temporary:
         spool = Path(temporary)
@@ -269,7 +264,7 @@ async def benchmark(work, cg):
         scheduler = Scheduler(LocalClient(), spool, Settings.from_env().jobs,
                               admission=admission, convert_file=measured_convert)
         scheduler.start()
-        if scheduler.limits.workers != 1 or scheduler.limits.job_seconds != 3600:
+        if scheduler.limits.workers != 1:
             await scheduler.close()
             raise RuntimeError("Benchmark requires the standard job limits")
         # The live spool marker and its own lock are expected between jobs.
@@ -285,13 +280,13 @@ async def benchmark(work, cg):
                 before = monitor.take()
                 offset = len(monitor.samples)
                 start = monotonic()
-                job = scheduler.submit(1, 1, Target("emote", current[1]), deliver=deliver)
+                job = scheduler.submit(1, 1, Target("emote", current[1]), send=send)
                 async with asyncio.timeout(30):
                     result = await job.wait()
                 if monitor.stop_reason:
                     raise RuntimeError(monitor.stop_reason)
                 [item] = result.items
-                if (result.delivery != "checked" or item.state != "success" or job.directory.exists()
+                if (result.delivery != "sent" or item.state != "success" or job.directory.exists()
                         or timing.get("validation") != "local"):
                     raise RuntimeError(f"Unqualified output: {current[0]} {item.code or result.code}")
                 after = monitor.take()

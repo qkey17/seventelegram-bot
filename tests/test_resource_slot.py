@@ -69,7 +69,7 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         job.deadline = asyncio.get_running_loop().time() - 1
         allowed.set()
         result = await job.wait()
-        self.assertEqual(result.code, "deadline")
+        self.assertEqual(result.code, "idle_timeout")
         self.assertEqual(result.counts["cancelled"], 1)
 
     async def test_shutdown_and_job_task_repeated_cancel_cannot_release_early(self):
@@ -168,7 +168,7 @@ class LinuxSlotTests(unittest.IsolatedAsyncioTestCase):
 
     def start_scheduler(self, admission, convert_file=fake_converter, *, seconds=5):
         data = {"set": (item("one"), item("two")), "emote": (item("one"),)}
-        scheduler = Scheduler(Client(data), self.root / "spool", Limits(job_seconds=seconds),
+        scheduler = Scheduler(Client(data), self.root / "spool", Limits(idle_seconds=seconds),
                               admission=admission, convert_file=convert_file)
         scheduler.start()
         self.addAsyncCleanup(scheduler.close)
@@ -268,14 +268,13 @@ class LinuxSlotTests(unittest.IsolatedAsyncioTestCase):
             if emote.name == "two":
                 fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        async def deliver(result, directory):
-            self.assertEqual(result.counts["success"], 1)
-            self.assertTrue((directory / result.items[0].filename).is_file())
-            return "checked"
+        async def send(file, part, _truncated):
+            self.assertTrue(file.path.is_file())
+            self.assertEqual(part, 1)
 
         scheduler.client.before_download = occupy_after_first
-        finished = await scheduler.submit(1, 1, SET, deliver=deliver).wait()
-        self.assertEqual((finished.code, finished.delivery), ("deadline", "checked"))
+        finished = await scheduler.submit(1, 1, SET, send=send).wait()
+        self.assertEqual((finished.code, finished.delivery, finished.sent_items), ("idle_timeout", "sent", 1))
         self.assertEqual(finished.counts["cancelled"], 1)
         cancelled = scheduler.submit(2, 2, SINGLE)
         await until(lambda: cancelled.status == "waiting_conversion")
@@ -315,7 +314,7 @@ class LinuxSlotTests(unittest.IsolatedAsyncioTestCase):
         self.path.unlink()
         result = await scheduler.submit(1, 1, SET).wait()
         self.assertEqual(result.code, "resource_unavailable")
-        self.assertEqual([outcome.state for outcome in result.items], ["failed", "unprocessed"])
+        self.assertEqual(result.counts, {"failed": 1, "unprocessed": 1})
         self.assertEqual(calls, [20])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and FFprobe required")

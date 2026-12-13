@@ -10,24 +10,21 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
+from telegram.error import TimedOut
+
 from bot.handlers import CANCEL_PREFIX, SCHEDULER_KEY, TelegramJob, handle_cancel, handle_message
 from config import Settings
 from converter.core import ConversionError, VIDEO_BUDGET
-from jobs.results import DeliveryLimit, archive_part, plan
-from jobs.scheduler import ItemResult, JobResult, Limits, Scheduler, SCRATCH_BYTES, SubmissionError, blocking
+from jobs.results import DeliveryFile
+from jobs.scheduler import Limits, Scheduler, SCRATCH_BYTES, SubmissionError, blocking
+from jobs.traffic import Traffic, TrafficLimits
 from main import stop_jobs
-from seven_tv.api import Emote, SevenTVError, Target, Variant
+from seven_tv.api import Emote, Page, SevenTVError, Target, Variant
 
 SET = Target("set", "01M5SXSSG9QE3YT2P21T4HVJGH")
 SINGLE = Target("emote", "01G6REDHHR00068806HB3KD81P")
 WEBP = Variant("4x.webp", "webp", 128, 128, 1, 100)
 SMALL = Variant("3x.webp", "webp", 96, 96, 1, 80)
-
-async def prepare(result, directory, maximum):
-    parts, info = plan(result, directory, maximum)
-    assert len(parts) == 1
-    return await archive_part(result, directory, parts[0], info, 1, 1, maximum)
-
 
 def item(name, animated=False, variants=(WEBP,)):
     return Emote(SINGLE.id, name, animated, variants)
@@ -42,10 +39,14 @@ class Client:
         self.before_fetch = None
         self.before_download = None
 
-    async def fetch(self, target):
+    async def pages(self, target):
         if self.before_fetch:
             await self.before_fetch(target)
-        return self.data[target.kind]
+        items = self.data[target.kind]
+        for start in range(0, len(items), 64):
+            yield Page(len(items), items[start:start + 64])
+        if not items:
+            yield Page(0, ())
 
     async def download(self, emote, variant, path):
         self.calls.append((emote.name, variant.name))
@@ -72,19 +73,20 @@ def fake_converter(source, work, options, *, cancel):
     return SimpleNamespace(path=output, validation="local", format=fmt, truncated=False)
 
 
-async def until(predicate):
-    async with asyncio.timeout(6):
+async def until(predicate, seconds=6):
+    async with asyncio.timeout(seconds):
         while not predicate():
             await asyncio.sleep(0.002)
 
 
 class SchedulerTests(unittest.IsolatedAsyncioTestCase):
-    def make(self, data, *, limits=None, convert_file=fake_converter, admission=None):
+    def make(self, data, *, limits=None, convert_file=fake_converter, admission=None, traffic=None):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         client = Client(data)
         self.root = Path(temporary.name)
-        scheduler = Scheduler(client, self.root, limits, convert_file=convert_file, admission=admission)
+        scheduler = Scheduler(client, self.root, limits, convert_file=convert_file, admission=admission,
+                              traffic=traffic)
         scheduler.start()
         self.addAsyncCleanup(scheduler.close)
         return scheduler, client
@@ -99,11 +101,10 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             service, _ = self.make({"emote": (item("video", animated=True),)}, convert_file=converter)
             reserved = []
 
-            async def deliver(result, folder):
-                reserved.append(service.reserved_bytes)
+            result = await service.submit(1, 1, SINGLE, send=AsyncMock(side_effect=lambda *_:
+                                          reserved.append(service.reserved_bytes))).wait()
 
-            result = await service.submit(1, 1, SINGLE, deliver=deliver).wait()
-            self.assertEqual(reserved, [SCRATCH_BYTES + VIDEO_BUDGET + 4096])
+            self.assertEqual(reserved, [SCRATCH_BYTES + 65536 + 4096] if size == VIDEO_BUDGET else [])
             expected = "success" if size == VIDEO_BUDGET else "failed"
             self.assertEqual(result.items[0].state, expected)
             self.assertEqual(service.reserved_bytes, SCRATCH_BYTES)
@@ -129,19 +130,17 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         service, _ = self.make({"set": (item("../CON"), item("../CON"), item("a/b"), item("a\\b"))})
         deliveries = {}
 
-        async def deliver(result, folder):
-            package = await prepare(result, folder, service.limits.max_archive_bytes)
+        async def send(package, part, truncated):
+            self.assertEqual(part, 1)
             with ZipFile(package.path) as archive:
-                deliveries[result.id] = (folder, archive.namelist()[1:])
-            return "checked"
+                deliveries[package.path.parent] = archive.namelist()[1:]
 
-        a = service.submit(1, 17, SET, deliver=deliver)
-        b = service.submit(2, 18, SET, deliver=deliver)
+        a = service.submit(1, 17, SET, send=send)
+        b = service.submit(2, 18, SET, send=send)
         self.assertNotEqual(a.directory, b.directory)
-        for result in await asyncio.gather(a.wait(), b.wait()):
+        for folder, result in zip((a.directory, b.directory), await asyncio.gather(a.wait(), b.wait())):
             self.assertEqual(result.counts["success"], 4)
-            folder, names = deliveries[result.id]
-            self.assertEqual(names, ["0001-CON.webp", "0002-CON.webp", "0003-a_b.webp", "0004-a_b.webp"])
+            self.assertEqual(deliveries[folder], ["0001-CON.webp", "0002-CON.webp", "0003-a_b.webp", "0004-a_b.webp"])
             self.assertFalse(folder.exists())
         self.assertEqual(service.reserved_bytes, SCRATCH_BYTES)
 
@@ -166,6 +165,131 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         hold_first.set()
         await asyncio.gather(large.wait(), other.wait())
         self.assertEqual([name for name, _ in client.calls], ["first", "other", "second", "third"])
+
+    async def test_public_accepts_consecutive_repeats_and_all_queue_slots_can_hold_sets(self):
+        clock = lambda: 0
+        service, client = self.make({"set": (item("one"),)}, traffic=Traffic(TrafficLimits(), clock))
+        for _ in range(4):
+            result = await service.submit(1, 1, SET).wait()
+            self.assertEqual(result.counts["success"], 1)
+        release = asyncio.Event()
+        client.before_download = lambda _: release.wait()
+        jobs = [service.submit(i, i, SET) for i in range(1, 7)]
+        with self.assertRaisesRegex(SubmissionError, "queue_full"):
+            service.submit(7, 7, SET)
+        release.set()
+        for result in await asyncio.gather(*(job.wait() for job in jobs)):
+            self.assertEqual(result.counts["success"], 1)
+
+    async def test_rapid_cancel_strikes_only_for_valid_owner_callbacks(self):
+        service, client = self.make({"set": (item("one"),)}, traffic=Traffic(TrafficLimits(), lambda: 0))
+        pending = asyncio.Event()
+        client.before_download = lambda _: pending.wait()
+        for _ in range(4):
+            job = service.submit(1, 1, SET)
+            await until(lambda: job.status == "downloading")
+            self.assertFalse(service.cancel(job.id, 2, 1))
+            self.assertTrue(service.cancel(job.id, 1, 1))
+            self.assertFalse(service.cancel(job.id, 1, 1))
+            await job.wait()
+        with self.assertRaisesRegex(SubmissionError, "rapid_cancel_limit"):
+            service.submit(1, 1, SET)
+        other = service.submit(2, 2, SET)
+        pending.set()
+        self.assertEqual((await other.wait()).counts["success"], 1)
+
+    async def test_set_progress_can_exceed_idle_window(self):
+        service, client = self.make({"set": (item("one"),) * 8}, limits=Limits(idle_seconds=0.4))
+        client.before_download = lambda _: asyncio.sleep(0.1)
+        result = await service.submit(1, 1, SET).wait()
+        self.assertEqual(result.counts["success"], 8)
+        self.assertEqual(result.status, "finished")
+
+    async def test_pause_full_buffer_only_for_slow_job_and_cancel_delivers_buffer(self):
+        service, _ = self.make({"set": (item("archive"),) * 650, "emote": (item("single"),)})
+        allow_send = asyncio.Event()
+        attempted = []
+
+        async def send(file, part, _truncated):
+            with ZipFile(file.path) as archive:
+                attempted.append((part, len(archive.namelist()) - 1))
+            if part == 1:
+                await allow_send.wait()
+
+        big = service.submit(1, 1, SET, send=send)
+        await until(lambda: big.status == "delivery_backpressure", seconds=25)
+        self.assertEqual(big.processed, 400)
+        self.assertEqual(attempted, [(1, 200)])
+        self.assertEqual(len(list(big.directory.glob("*.webp"))), 400)
+        self.assertEqual(len(list(big.directory.glob("*.zip"))), 1)
+        other = await service.submit(2, 2, SINGLE).wait()
+        self.assertEqual(other.counts["success"], 1)
+        self.assertTrue(service.cancel(big.id, 1, 1))
+        allow_send.set()
+        result = await big.wait()
+        self.assertEqual(result.counts, {"success": 400, "unprocessed": 250})
+        self.assertEqual((result.sent_items, result.sent_parts, result.status), (400, 2, "cancelled"))
+        self.assertEqual(attempted, [(1, 200), (2, 200)])
+        self.assertEqual(service.reserved_bytes, SCRATCH_BYTES)
+
+    async def test_size_split_then_unknown_send_does_not_retry_or_skip_ahead(self):
+        service, _ = self.make({"set": (item("same"),) * 20}, limits=Limits(max_archive_bytes=530))
+        attempts = []
+
+        async def upload(file, part, _truncated):
+            with ZipFile(file.path) as archive:
+                self.assertLessEqual(file.size, 530)
+                attempts.append((part, archive.namelist()[1:]))
+            if part == 2:
+                raise TimedOut()
+
+        result = await service.submit(1, 1, SET, send=upload).wait()
+        self.assertEqual([part for part, _ in attempts], [1, 2])
+        confirmed = attempts[0][1]
+        self.assertEqual(confirmed, [f"{i:04}-same.webp" for i in range(1, len(confirmed) + 1)])
+        self.assertEqual(result.sent_items, len(confirmed))
+        self.assertEqual(result.delivery, "partial")
+        self.assertGreater(result.counts["unprocessed"], 0)
+        self.assertEqual(service.reserved_bytes, SCRATCH_BYTES)
+
+    async def test_size_split_delivers_each_success_once_with_interleaved_failures(self):
+        broken = Emote(None, "missing", False, error="no_source")
+        entries = ((item("same"), broken, item("same")) * 8)
+        service, _ = self.make({"set": entries}, limits=Limits(max_archive_bytes=600))
+        names = []
+        seen_parts = []
+
+        async def send(file, part, _truncated):
+            self.assertLessEqual(file.size, 600)
+            seen_parts.append(part)
+            with ZipFile(file.path) as archive:
+                self.assertIsNone(archive.testzip())
+                names.extend(archive.namelist()[1:])
+
+        result = await service.submit(1, 1, SET, send=send).wait()
+        self.assertEqual(names, [f"{i + 1:04}-same.webp" for i, row in enumerate(entries) if row.error is None])
+        self.assertGreater(len(seen_parts), 1)
+        self.assertEqual(seen_parts, list(range(1, result.sent_parts + 1)))
+        self.assertEqual((result.sent_items, result.counts["failed"], result.delivery), (16, 8, "sent"))
+
+    async def test_delivery_semaphore_wait_has_own_timeout_and_never_sends(self):
+        limits = Limits(delivery_wait_seconds=0.15)
+        service, _ = self.make({"emote": (item("upload"),)}, limits=limits)
+        occupied, release = asyncio.Event(), asyncio.Event()
+
+        async def first_upload(*_):
+            occupied.set()
+            await release.wait()
+
+        first = service.submit(1, 1, SINGLE, send=first_upload)
+        await until(occupied.is_set)
+        unexpected = AsyncMock()
+        second = await service.submit(2, 2, SINGLE, send=unexpected).wait()
+        self.assertEqual(second.delivery, "expired")
+        unexpected.assert_not_called()
+        release.set()
+        self.assertEqual((await first.wait()).sent_items, 1)
+        self.assertEqual(service.reserved_bytes, SCRATCH_BYTES)
 
     async def test_cancel_queued_checks_owner_chat_and_stale_job_id(self):
         service, client = self.make({"set": (item("active"),), "emote": (item("waiting"),)})
@@ -220,19 +344,17 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             if emote.name == "two":
                 await blocked.wait()
 
-        async def deliver(result, directory):
-            archive = await prepare(result, directory, service.limits.max_archive_bytes)
+        async def send(archive, *_):
             with ZipFile(archive.path) as zip_file:
                 self.assertEqual(zip_file.namelist(), ["manifest.txt", "0001-one.webp"])
-            return "partial"
 
         client.before_download = download
-        job = service.submit(1, 10, SET, deliver=deliver)
+        job = service.submit(1, 10, SET, send=send)
         await until(lambda: len(client.calls) == 2)
         self.assertTrue(service.cancel(job.id, 1, 10))
         result = await job.wait()
-        self.assertEqual([row.state for row in result.items], ["success", "cancelled", "unprocessed"])
-        self.assertEqual(result.delivery, "partial")
+        self.assertEqual(result.counts, {"success": 1, "cancelled": 1, "unprocessed": 1})
+        self.assertEqual((result.status, result.sent_parts, result.sent_items), ("cancelled", 1, 1))
 
     async def test_network_error_and_invalid_input_fallback_are_partial(self):
         failed = Emote(None, "bad metadata", False, error="invalid_metadata")
@@ -248,21 +370,19 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                                     convert_file=fail_once)
         client.failure["network", WEBP.name] = "network_error"
         result = await service.submit(1, 10, SET).wait()
-        self.assertEqual([row.state for row in result.items], ["failed", "success", "failed"])
-        self.assertEqual(result.items[0].code, "network_error")
-        self.assertEqual(result.items[1].variant, "3x.webp")
-        self.assertEqual(result.items[2].code, "invalid_metadata")
+        self.assertEqual(result.counts, {"failed": 2, "success": 1, "unprocessed": 0})
+        self.assertIn(("convert", "3x.webp"), client.calls)
         self.assertNotIn(("network", "3x.webp"), client.calls)
 
     async def test_disk_reservation_waits_while_existing_result_is_delivered(self):
         service, _ = self.make({"emote": (item("same"),)}, limits=Limits(disk_bytes=SCRATCH_BYTES + 100_000))
         waiting_upload = asyncio.Event()
 
-        async def deliver(result, directory):
+        async def send(file, *_):
             await waiting_upload.wait()
-            self.assertTrue((directory / result.items[0].filename).exists())
+            self.assertTrue(file.path.exists())
 
-        first = service.submit(1, 10, SINGLE, deliver=deliver)
+        first = service.submit(1, 10, SINGLE, send=send)
         await until(lambda: first.delivery_task is not None)
         second = service.submit(2, 11, SINGLE)
         await until(lambda: second.status == "waiting_disk")
@@ -279,7 +399,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         async def deliver(*args):
             await never.wait()
 
-        first = service.submit(1, 10, SINGLE, deliver=deliver)
+        first = service.submit(1, 10, SINGLE, send=deliver)
         await until(lambda: first.delivery_task is not None)
         other = service.submit(2, 11, SINGLE)
         await until(lambda: len(client.calls) == 2)
@@ -298,10 +418,10 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError("fixture did not release")
             self.assertTrue(directory.exists())
 
-        async def deliver(result, directory):
-            await blocking(archive, directory, stop=stopped)
+        async def deliver(file, *_):
+            await blocking(archive, file.path.parent, stop=stopped)
 
-        job = service.submit(1, 10, SINGLE, deliver=deliver)
+        job = service.submit(1, 10, SINGLE, send=deliver)
         try:
             await until(stopped.is_set)
             self.assertFalse(job.result.done())
@@ -388,33 +508,36 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(job.directory.exists())
 
     async def test_job_deadline_cancels_metadata(self):
-        service, client = self.make({"emote": ()}, limits=Limits(job_seconds=0.05))
+        service, client = self.make({"emote": ()}, limits=Limits(idle_seconds=0.05))
         client.before_fetch = lambda _: asyncio.sleep(10)
         job = service.submit(1, 10, SINGLE)
         result = await job.wait()
         self.assertEqual(result.status, "cancelled")
-        self.assertEqual(result.code, "deadline")
+        self.assertEqual(result.code, "idle_timeout")
 
     async def test_synthetic_582_mixed_results_and_bounded_zip(self):
         items = tuple(item(f"sample {n}", animated=n < 362) for n in range(582))
         service, _ = self.make({"set": items})
         peak = []
 
-        async def deliver(result, directory):
-            peak.append(service.reserved_bytes)
-            pack = await prepare(result, directory, service.limits.max_archive_bytes)
-            with ZipFile(pack.path) as archive:
-                self.assertEqual(len(archive.namelist()), 583)
-                self.assertEqual(sum(name.endswith(".webm") for name in archive.namelist()), 362)
-                self.assertIsNone(archive.testzip())
-            with self.assertRaises(DeliveryLimit):
-                await prepare(result, directory, 100)
-            return "checked"
+        names = []
+        sizes = []
 
-        job = service.submit(3, 11, SET, deliver=deliver)
+        async def send(pack, part, _truncated):
+            peak.append(service.reserved_bytes)
+            with ZipFile(pack.path) as archive:
+                self.assertEqual(part, len(sizes) + 1)
+                names.extend(archive.namelist()[1:])
+                sizes.append(len(archive.namelist()) - 1)
+                self.assertIsNone(archive.testzip())
+
+        job = service.submit(3, 11, SET, send=send)
         result = await job.wait()
         self.assertEqual(result.counts["success"], 582)
-        self.assertEqual(result.delivery, "checked")
+        self.assertEqual(result.delivery, "sent")
+        self.assertEqual(sizes, [200, 200, 182])
+        self.assertEqual(len(set(names)), 582)
+        self.assertEqual(sum(name.endswith(".webm") for name in names), 362)
         self.assertLessEqual(peak[0], service.limits.disk_bytes)
         self.assertFalse(job.directory.exists())
 
@@ -432,8 +555,8 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(job.directory.exists())
                 finished.set()
 
-        presenter = TelegramJob(SimpleNamespace(reply_document=send, reply_text=AsyncMock()), 4000)
-        job = service.submit(1, 10, SET, deliver=presenter.deliver)
+        presenter = TelegramJob(SimpleNamespace(reply_document=send, reply_text=AsyncMock()))
+        job = service.submit(1, 10, SET, send=presenter.send)
         await asyncio.wait_for(entered.wait(), 5)
         self.assertEqual(service.reserved_bytes, SCRATCH_BYTES + 65536 + 4096 + 4000 + 4096)
         await service.close()
@@ -485,11 +608,10 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 name = f"0001-demo.{fmt}"
                 (directory / name).write_bytes(b"fixture")
                 origin = SimpleNamespace(reply_document=AsyncMock(), reply_text=AsyncMock())
-                result = JobResult("sample", SINGLE, "finished", (
-                    ItemResult("demo", "success", filename=name, format=fmt),
-                ))
-                self.assertEqual(await TelegramJob(origin, 5000).deliver(result, directory), "sent")
+                await TelegramJob(origin).send(DeliveryFile(directory / name, name, 7), None, fmt == "webm")
                 self.assertEqual(origin.reply_document.call_args.args[0].filename, name)
+                expected = "Анимация сокращена до первых трёх секунд." if fmt == "webm" else None
+                self.assertEqual(origin.reply_document.call_args.kwargs["caption"], expected)
 
     def test_config_can_select_png_and_tighten_deadlines(self):
         with patch.dict("os.environ", {"7TG_CONVERSION_STATIC_FORMAT": "png",

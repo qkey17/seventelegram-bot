@@ -1,0 +1,103 @@
+name: Build or deploy 7TG
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Reviewed full commit SHA on main
+        required: true
+        type: string
+      deploy:
+        description: Update Oracle after a protected environment approval
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 7tg-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      checksum: ${{ steps.bundle.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select exact reviewed revision
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/main
+          git checkout --detach "$RELEASE_SHA"
+      - name: Install Linux prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -w libvpx-vp9
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --no-deps --only-binary=:all: --require-hashes -r deploy/runtime-lock.txt
+          .venv/bin/python -m pip install --no-deps --only-binary=:all: -r experiments/requirements-lock.txt
+          .venv/bin/python -m pip check
+      - name: Run application and Linux slot tests
+        run: |
+          mkdir -p experiments/artifacts/sources
+          cd experiments/artifacts/sources
+          curl --fail --silent --show-error --proto '=https' --max-time 20 --max-filesize 2000000 -o dance-4x.webp 'https://cdn.7tv.app/emote/01F6PWXW5R0005589X3BDJC4QC/4x.webp'
+          curl --fail --silent --show-error --proto '=https' --max-time 20 --max-filesize 2000000 -o shto-4x.avif 'https://cdn.7tv.app/emote/01G6REDHHR00068806HB3KD81P/4x.avif'
+          curl --fail --silent --show-error --proto '=https' --max-time 20 --max-filesize 2000000 -o shto-4x.webp 'https://cdn.7tv.app/emote/01G6REDHHR00068806HB3KD81P/4x.webp'
+          printf '%s\n' \
+            'b29ae42dce85ff9b3a40e963b50265ec2ab85bfd2ac0325c21afb4a50e1dc44c  dance-4x.webp' \
+            '5cd5b1d299492e5fac97d8d728561be9bcd708b7aa6d133f3a6dbdfc6f6e4bc1  shto-4x.avif' \
+            '7dd61d2f14c70e168989d5c0521b54c06d315542d52c848f02fbc7559345eaf8  shto-4x.webp' | sha256sum -c -
+          cd ../../..
+          .venv/bin/python -m unittest discover -s tests -v
+      - name: Build production-only archive
+        id: bundle
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          .venv/bin/python deploy/build-release.py "$RELEASE_SHA" release.tar.gz
+          .venv/bin/python deploy/build-release.py "$RELEASE_SHA" rebuilt.tar.gz
+          cmp release.tar.gz rebuilt.tar.gz
+          printf 'checksum=%s\n' "$(sha256sum release.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: 7tg-release
+          path: release.tar.gz
+          if-no-files-found: error
+
+  oracle:
+    if: inputs.deploy && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: oracle-7tg
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: 7tg-release
+      - name: Check and update Oracle
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+          CHECKSUM: ${{ needs.verify.outputs.checksum }}
+          ORACLE_DESTINATION: ${{ vars.ORACLE_DESTINATION }}
+          ORACLE_HOST_KEYS: ${{ secrets.ORACLE_HOST_KEYS }}
+          ORACLE_KEY: ${{ secrets.ORACLE_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ && "$CHECKSUM" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$ORACLE_DESTINATION" =~ ^seventg-deploy@[a-zA-Z0-9.:-]+$ ]]
+          test "$(sha256sum release.tar.gz | cut -d' ' -f1)" = "$CHECKSUM"
+          umask 077
+          temp="$(mktemp -d)"
+          trap 'rm -rf -- "$temp"' EXIT
+          printf '%s\n' "$ORACLE_KEY" > "$temp/key"
+          printf '%s\n' "$ORACLE_HOST_KEYS" > "$temp/known_hosts"
+          ssh_args=(-T -i "$temp/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o "UserKnownHostsFile=$temp/known_hosts")
+          ssh "${ssh_args[@]}" "$ORACLE_DESTINATION" "release $RELEASE_SHA $CHECKSUM" < release.tar.gz

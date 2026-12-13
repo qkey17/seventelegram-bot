@@ -1,0 +1,13 @@
+[
+  {"key": "shto", "id": "01G6REDHHR00068806HB3KD81P", "role": "Ссылка владельца, прямоугольная анимация и сравнение форматов", "variants": ["2x.webp", "3x.webp", "4x.avif", "4x.gif"]},
+  {"key": "paidchatter", "id": "01HFBXR8GG0003CV8WEE0DKACP", "role": "Очень широкий статический эмоут", "variants": ["2x.webp", "3x.webp", "4x.avif", "4x.png"]},
+  {"key": "maelle", "id": "01JWGARJEEVEWNW5HVX45N8D6X", "role": "Широкая детализированная статика с самым тяжёлым WebP 4x в наборе", "variants": ["2x.webp", "3x.webp", "4x.avif", "4x.png"]},
+  {"key": "wisetree", "id": "01GEAMCZ00000D2JB9BX6A64AE", "role": "Квадратная детализированная статика", "variants": ["2x.webp", "3x.webp", "4x.avif", "4x.png"]},
+  {"key": "partypls", "id": "01H4HX3GX8000AD0ZSNEJNWSP8", "role": "Широкий зацикленный жест", "variants": ["3x.webp", "4x.avif"]},
+  {"key": "arrive", "id": "01F6Q92RGG000A6S4F82D85T0B", "role": "Квадратная рисованная анимация с прозрачным полем", "variants": ["2x.webp", "3x.webp", "4x.avif"]},
+  {"key": "peepodj", "id": "01FBS4X63R000AAZQB4F0E7SEB", "role": "Детализированная рисованная анимация", "variants": ["3x.webp", "4x.avif"]},
+  {"key": "catclap", "id": "01H9D5QNVR0005XNK7Z4N9D90F", "role": "Длинная последовательность кадров и проверка темпа", "variants": ["3x.webp", "4x.avif"]},
+  {"key": "angry", "id": "01G9N9PGC0000D5R8HGE37V4ES", "role": "Крупный многокадровый источник", "variants": ["3x.webp", "4x.avif"]},
+  {"key": "dance", "id": "01F6PWXW5R0005589X3BDJC4QC", "role": "Длинная квадратная анимация, много кадров и ограничение Telegram по длине", "variants": ["3x.webp", "4x.avif"]},
+  {"key": "beercat", "id": "01J21D8BKG0009X8NKB0YNM4BS", "role": "Детализированный прямоугольный сюжет с быстрым движением", "variants": ["3x.webp", "4x.avif"]}
+]

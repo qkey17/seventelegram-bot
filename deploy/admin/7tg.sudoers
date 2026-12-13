@@ -1,0 +1,2 @@
+Defaults:seventg-deploy env_reset, !setenv, secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+seventg-deploy ALL=(root) NOPASSWD:NOSETENV: /usr/bin/systemctl start 7tg-update.service, /usr/bin/systemctl stop 7tg.service, /usr/bin/systemctl reset-failed 7tg.service, /usr/bin/systemctl start 7tg.service

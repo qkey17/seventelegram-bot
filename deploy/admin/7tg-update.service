@@ -1,0 +1,34 @@
+[Unit]
+Description=Apply a queued 7TG release as the deploy user
+ConditionPathExists=/var/lib/7tg-deploy/inbox/pending
+
+[Service]
+Type=oneshot
+User=seventg-deploy
+Group=seventg-deploy
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/7tg/release_manager.py update
+ExecStopPost=/usr/bin/python3 -I /usr/local/libexec/7tg/release_manager.py recover
+TimeoutStartSec=600
+TimeoutStopSec=180
+KillMode=control-group
+UMask=0022
+CPUQuota=100%
+CPUWeight=25
+MemoryHigh=192M
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=48
+LimitFSIZE=400M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/opt/7tg/app /var/lib/7tg-deploy/inbox
+InaccessiblePaths=/etc/7tg -/var/lib/tdb-bot-api -/run/docker.sock -/run/containerd -/run/podman -/run/user
+IPAddressAllow=127.0.0.53/32
+IPAddressDeny=localhost link-local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7

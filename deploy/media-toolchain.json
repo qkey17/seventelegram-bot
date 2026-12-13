@@ -1,0 +1,11 @@
+{
+  "name": "ffmpeg-N-129927-g09108af8f4-linux64-gpl",
+  "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-12-12-49/ffmpeg-N-129927-g09108af8f4-linux64-gpl.tar.xz",
+  "sha256": "2216b034d706832cfb1dec7d1c6e1da78a224ac937bc0ffcb76d6056617ef3e4",
+  "size": 64806400,
+  "architecture": "x86_64",
+  "tools": {
+    "ffmpeg": 180190960,
+    "ffprobe": 179941040
+  }
+}

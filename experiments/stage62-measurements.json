@@ -1,0 +1,243 @@
+{
+  "qualification": "PASS for the observed 304.6 MB MP4 and one 7TG worker",
+  "initial_trials": {
+    "samples": 2854,
+    "observation_seconds": 764.778,
+    "min_ram_bytes": 399388672,
+    "min_disk_available_bytes": 20778692608,
+    "max_7tg_spool_bytes": 9397928,
+    "mp4_observed_max_bytes": 303887434,
+    "mp4_samples_with_read_progress": 43,
+    "mp4_observation_windows": [
+      {
+        "first": 343.345,
+        "last": 362.998,
+        "bytes": 94410844,
+        "min_ram_bytes": 435650560,
+        "progress_samples": 8,
+        "concurrent_media_samples": 0,
+        "max_current_by_group": {
+          "7tg": 163930112,
+          "tcd": 178171904,
+          "local_api": 134205440
+        }
+      },
+      {
+        "first": 628.557,
+        "last": 641.861,
+        "bytes": 296792064,
+        "min_ram_bytes": 463335424,
+        "progress_samples": 35,
+        "concurrent_media_samples": 0,
+        "max_current_by_group": {
+          "7tg": 91877376,
+          "tcd": 230256640,
+          "local_api": 134565888
+        }
+      },
+      {
+        "first": 642.9,
+        "last": 694.439,
+        "bytes": 303887434,
+        "min_ram_bytes": 427900928,
+        "progress_samples": 0,
+        "concurrent_media_samples": 62,
+        "max_current_by_group": {
+          "7tg": 201314304,
+          "tcd": 183427072,
+          "local_api": 134041600
+        }
+      }
+    ],
+    "confirmed_overlap_seconds_sampled": 0.0,
+    "7tg_media_samples": 358,
+    "7tg_media_samples_with_7tg_slot": 358,
+    "7tg_media_samples_with_tcd_slot": 0,
+    "tcd_slot_samples": 390,
+    "memory_pressure_final": [
+      "some avg10=0.00 avg60=1.73 avg300=2.67 total=1224691755",
+      "full avg10=0.00 avg60=1.55 avg300=2.41 total=1084053876"
+    ],
+    "groups": {
+      "7tg": {
+        "observed_current_max": 201588736,
+        "kernel_peak_read_at_end": 201850880,
+        "cpu_seconds": 93.419042,
+        "event_deltas": {
+          "low": 0,
+          "high": 1741,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      },
+      "tcd": {
+        "observed_current_max": 362602496,
+        "kernel_peak_read_at_end": 362827776,
+        "cpu_seconds": 112.164185,
+        "event_deltas": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      },
+      "local_api": {
+        "observed_current_max": 134565888,
+        "kernel_peak_read_at_end": 136105984,
+        "cpu_seconds": 15.207373,
+        "event_deltas": {
+          "low": 0,
+          "high": 430,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      }
+    },
+    "guard": [],
+    "external_tcp": {
+      "count": 55,
+      "max_ack_delta": 880,
+      "coincident_seconds": 0,
+      "coincident_bytes": 0
+    },
+    "deployed_revision": "566550d3b6e3ca938ecff41befa414a81141994f",
+    "opened_mp4_overlap_seconds": 17.579,
+    "confirmed_active_transfer_overlap_seconds": 0,
+    "qualification": "NOT VERIFIED",
+    "local_api_after_normal_close": {
+      "memory_mib_at_close": 109.02734375,
+      "memory_mib_after_10_seconds": 32.90234375,
+      "cpu_seconds_over_10_seconds": 0.172547
+    },
+    "acceptance": {
+      "owner_confirmed_by_private_challenge": true,
+      "information_replies": 2,
+      "document_deliveries_single": 5,
+      "document_deliveries_set": 1,
+      "document_deliveries_partial_set": 1,
+      "confirmed_cancel_callbacks": 1,
+      "slot_acquisitions": 42,
+      "slot_releases": 42,
+      "max_wait_seconds": 1.249,
+      "max_hold_seconds": 14.695
+    },
+    "final_service": {
+      "active": "inactive",
+      "state": "dead",
+      "boot": "disabled",
+      "normal_stop_verified": true,
+      "restart_polling_verified": true
+    }
+  },
+  "qualifying_repeat": {
+    "samples": 1588,
+    "observation_seconds": 486.148,
+    "min_ram_bytes": 419352576,
+    "min_disk_available_bytes": 20775018496,
+    "max_7tg_spool_bytes": 11616534,
+    "mp4_observed_max_bytes": 304626880,
+    "mp4_samples_with_read_progress": 46,
+    "mp4_observation_windows": [
+      {
+        "first": 183.958,
+        "last": 259.258,
+        "bytes": 304626880,
+        "min_ram_bytes": 434573312,
+        "progress_samples": 46,
+        "concurrent_media_samples": 154,
+        "max_current_by_group": {
+          "7tg": 176320512,
+          "tcd": 196747264,
+          "local_api": 135344128
+        }
+      }
+    ],
+    "confirmed_overlap_seconds_sampled": 9.806,
+    "external_tcp_overlap_seconds_sampled": 28.512,
+    "external_tcp_overlap_acknowledged_bytes": 169378392,
+    "7tg_media_samples": 710,
+    "7tg_media_samples_with_7tg_slot": 710,
+    "7tg_media_samples_with_tcd_slot": 0,
+    "tcd_slot_samples": 244,
+    "memory_pressure_final": [
+      "some avg10=0.01 avg60=0.86 avg300=1.64 total=1236978371",
+      "full avg10=0.01 avg60=0.80 avg300=1.34 total=1093958155"
+    ],
+    "groups": {
+      "7tg": {
+        "observed_current_max": 193458176,
+        "kernel_peak_read_at_end": 194064384,
+        "cpu_seconds": 219.659108,
+        "event_deltas": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      },
+      "tcd": {
+        "observed_current_max": 328183808,
+        "kernel_peak_read_at_end": 362827776,
+        "cpu_seconds": 82.479934,
+        "event_deltas": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      },
+      "local_api": {
+        "observed_current_max": 135344128,
+        "kernel_peak_read_at_end": 136245248,
+        "cpu_seconds": 11.025525,
+        "event_deltas": {
+          "low": 0,
+          "high": 497,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      }
+    },
+    "guard": [],
+    "set_id": "01GBR7BNWR0003SYPQPW4C8XPC",
+    "items": 87,
+    "animated": 41,
+    "deliveries": 1,
+    "conversion_errors": 0,
+    "slot_acquired": 87,
+    "slot_released": 87,
+    "max_wait_seconds": 23.473,
+    "max_hold_seconds": 14.845,
+    "local_api_after_normal_close": {
+      "memory_mib_at_close": 65.40625,
+      "memory_mib_after_10_seconds": 36.3671875,
+      "cpu_seconds_over_10_seconds": 0.11966
+    }
+  },
+  "final_deployment": {
+    "revision": "f92dfa8d688fd24696bf041034e616961d14784b",
+    "active": "active",
+    "state": "running",
+    "boot": "enabled",
+    "authorization": "owner allowlist",
+    "polling_ready": true,
+    "retained_previous_revision": "566550d3b6e3ca938ecff41befa414a81141994f"
+  },
+  "not_verified": [
+    "TCD cancellation and residual TDLib work",
+    "MP4 around 1 GB",
+    "live request from a second Telegram account"
+  ]
+}

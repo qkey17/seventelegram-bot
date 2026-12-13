@@ -1,62 +1,312 @@
+"""The read-only 7TV REST v3 and CDN adapter."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import json
+from pathlib import Path
 import re
-import requests
+from time import monotonic
+from typing import Literal
 
-from config import API_TEMPLATE, EMOTE_API_TEMPLATES
+import httpx
 
-SET_LINK_RE = re.compile(r"7tv\.app/emote-sets/([A-Za-z0-9]+)")
-EMOTE_LINK_RE = re.compile(r"7tv\.app/emotes/([A-Za-z0-9]+)")
-
-
-def extract_set_id(text: str):
-    m = SET_LINK_RE.search(text)
-    return m.group(1) if m else None
-
-
-def extract_emote_id(text: str):
-    m = EMOTE_LINK_RE.search(text)
-    return m.group(1) if m else None
+API = "https://api.7tv.app/v3"
+CDN = "https://cdn.7tv.app"
+MAX_INPUT_BYTES = 12 * 1024 * 1024
+ITEM_LIMIT = 700
+ID = re.compile(r"(?:[a-fA-F0-9]{24}|[0-7][0-9A-HJKMNP-TV-Z]{25})")
+LINK = re.compile(r"https://7tv\.app/(emotes|emote-sets)/([^/?#]+)/?")
+FILE = re.compile(r"[1-4]x\.(webp|png|avif|gif)")
+TRANSIENT = {408, 429, 500, 502, 503, 504}
+CHUNK_SIZE = 65536
 
 
-def fetch_emote_list(set_id: str):
-    try:
-        r = requests.get(API_TEMPLATE.format(set_id=set_id), timeout=20)
-        r.raise_for_status()
-        return r.json()
-    except requests.RequestException:
+class SevenTVError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Target:
+    kind: Literal["emote", "set"]
+    id: str
+
+    def __post_init__(self):
+        if self.kind not in ("emote", "set") or not ID.fullmatch(self.id):
+            raise SevenTVError("invalid_link")
+
+
+def parse_link(text: str) -> Target | None:
+    if len(text) > 256:
         return None
+    match = LINK.fullmatch(text.strip())
+    if match is None or not ID.fullmatch(match[2]):
+        return None
+    return Target("set" if match[1] == "emote-sets" else "emote", match[2])
 
 
-def fetch_emote(emote_id: str):
-    for template in EMOTE_API_TEMPLATES:
+@dataclass(frozen=True)
+class Variant:
+    name: str
+    format: str
+    width: int
+    height: int
+    frames: int
+    size: int
+
+
+@dataclass(frozen=True)
+class Emote:
+    id: str | None
+    name: str
+    animated: bool
+    variants: tuple[Variant, ...] = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class NetworkLimits:
+    max_elements: int = ITEM_LIMIT
+    max_metadata_bytes: int = 4 * 1024 * 1024
+    max_download_bytes: int = MAX_INPUT_BYTES
+    connections: int = 2
+    request_seconds: float = 15
+    io_seconds: float = 5
+    retries: int = 1
+
+    def __post_init__(self):
+        bounds = (
+            (self.max_elements, 1, ITEM_LIMIT), (self.max_metadata_bytes, 1, 4 * 1024 * 1024),
+            (self.max_download_bytes, 1, MAX_INPUT_BYTES), (self.connections, 1, 4), (self.retries, 0, 2),
+        )
+        if any(type(value) is not int or not minimum <= value <= maximum for value, minimum, maximum in bounds):
+            raise ValueError("Invalid 7TV network limits")
+        if not 0 < self.io_seconds <= self.request_seconds <= 60:
+            raise ValueError("Invalid 7TV deadline")
+
+
+def _variant(value, byte_limit: int) -> Variant | None:
+    if not isinstance(value, dict):
+        return None
+    name = value.get("name")
+    match = FILE.fullmatch(name) if isinstance(name, str) and len(name) <= 12 else None
+    if match is None or match[1].upper() != value.get("format"):
+        return None
+    width, height, frames, size = (value.get(field) for field in ("width", "height", "frame_count", "size"))
+    if any(type(number) is not int for number in (width, height, frames, size)):
+        return None
+    pixels = width * height
+    if (not 1 <= width <= 2048 or not 1 <= height <= 2048 or not 1 <= frames <= 1000
+            or not 1 <= size <= byte_limit or pixels > 512 * 512 or pixels * frames > 32_000_000):
+        return None
+    return Variant(name, match[1], width, height, frames, size)
+
+
+def _rank(variants: list[Variant], animated: bool) -> tuple[Variant, ...]:
+    def geometry(file: Variant):
+        return file.width * file.height, max(file.width, file.height)
+
+    def by_quality(file: Variant):
+        return *geometry(file), file.format == "png", -file.size
+
+    if not animated:
+        primary = sorted((f for f in variants if f.frames == 1 and f.format in ("png", "webp")),
+                         key=by_quality, reverse=True)
+        if len(primary) >= 2 and primary[0].format == "png":
+            best_webp = next((f for f in primary if f.format == "webp" and geometry(f) == geometry(primary[0])
+                              and f.size * 1.25 < primary[0].size), None)
+            if best_webp is not None:
+                primary.remove(best_webp)
+                primary.insert(0, best_webp)
+        return tuple(primary[:2])
+    primary = sorted((f for f in variants if f.frames > 1 and f.format == "webp"), key=by_quality, reverse=True)
+    if not primary:
+        return tuple(sorted((f for f in variants if f.frames > 1 and f.format == "gif"),
+                            key=by_quality, reverse=True)[:1])
+    best = primary[0]
+    avif = min((f for f in variants if f.format == "avif" and (f.width, f.height, f.frames) ==
+                (best.width, best.height, best.frames) and f.size <= best.size * 0.65),
+               key=lambda f: f.size, default=None)
+    return (best, avif) if avif is not None else tuple(primary[:2])
+
+
+def _safe_label(name) -> str:
+    return name.strip()[:80] if isinstance(name, str) and name.strip() else "emote"
+
+
+def _parse_emote(raw, byte_limit, expected=None, alias=None) -> Emote:
+    if not isinstance(raw, dict):
+        return Emote(None, "emote", False, error="invalid_metadata")
+    data = raw.get("data", raw.get("emote", raw))
+    if not isinstance(data, dict):
+        return Emote(None, "emote", False, error="invalid_metadata")
+    name = _safe_label(alias if isinstance(alias, str) else data.get("name"))
+    emote_id, animated = data.get("id"), data.get("animated")
+    if (not isinstance(emote_id, str) or not ID.fullmatch(emote_id) or type(animated) is not bool
+            or (expected is not None and emote_id.lower() != expected.lower())):
+        return Emote(None, name, False, error="invalid_metadata")
+    host = data.get("host")
+    valid_hosts = {f"{CDN}/emote/{emote_id}", f"//cdn.7tv.app/emote/{emote_id}"}
+    if not isinstance(host, dict) or not isinstance(host.get("url"), str) or host["url"] not in valid_hosts:
+        return Emote(emote_id, name, animated, error="invalid_metadata")
+    files = host.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= 32:
+        return Emote(emote_id, name, animated, error="invalid_metadata")
+    variants = {item.name: item for file in files if (item := _variant(file, byte_limit)) is not None}
+    ranked = _rank(list(variants.values()), animated)
+    return Emote(emote_id, name, animated, ranked, None if ranked else "no_source")
+
+
+def _retry_delay(value: str | None, fallback: float) -> float:
+    if value:
+        if len(value) <= 10 and value.isascii() and value.isdecimal():
+            return float(value)
         try:
-            r = requests.get(template.format(emote_id=emote_id), timeout=20)
-            r.raise_for_status()
-            return r.json()
-        except requests.RequestException:
-            continue
-    return None
+            timestamp = parsedate_to_datetime(value)
+            if timestamp.tzinfo is not None:
+                return max(0, (timestamp - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return fallback
 
 
-def get_best_file_info(files):
-    webp_files = [f for f in files if f.get("format") == "WEBP"]
-    if not webp_files:
-        return None
-    return max(webp_files, key=lambda x: x.get("size", 0))
+def _matches_magic(header: bytes, format_: str) -> bool:
+    if format_ == "webp":
+        return header.startswith(b"RIFF") and header[8:12] == b"WEBP"
+    if format_ == "png":
+        return header.startswith(b"\x89PNG\r\n\x1a\n")
+    if format_ == "gif":
+        return header.startswith((b"GIF87a", b"GIF89a"))
+    return format_ == "avif" and header[4:8] == b"ftyp" and header[8:12] in (b"avif", b"avis")
 
 
-def get_best_file(files):
-    best = get_best_file_info(files)
-    return best.get("name") if best else None
+class SevenTV:
+    def __init__(self, limits: NetworkLimits | None = None, *, transport: httpx.AsyncBaseTransport | None = None):
+        self.limits = limits or NetworkLimits()
+        self._http = httpx.AsyncClient(
+            timeout=self.limits.io_seconds, limits=httpx.Limits(max_connections=self.limits.connections,
+                                                               max_keepalive_connections=self.limits.connections),
+            follow_redirects=False, trust_env=False, transport=transport,
+            headers={"Accept-Encoding": "identity", "User-Agent": "7TG-Converter"},
+        )
+        self._network_slots = asyncio.Semaphore(self.limits.connections)
+        self._cooldown: dict[str, float] = {}
 
+    async def close(self) -> None:
+        await self._http.aclose()
 
-def unwrap_emote(payload):
-    if not isinstance(payload, dict):
-        return None
+    async def fetch(self, target: Target) -> tuple[Emote, ...]:
+        endpoint = "emotes" if target.kind == "emote" else "emote-sets"
+        raw = await self._read(f"{API}/{endpoint}/{target.id}", self.limits.max_metadata_bytes)
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise SevenTVError("invalid_metadata") from exc
+        byte_limit = self.limits.max_download_bytes
+        if target.kind == "emote":
+            return (_parse_emote(data, byte_limit, expected=target.id),)
+        if (not isinstance(data, dict) or not isinstance(data.get("id"), str)
+                or data["id"].lower() != target.id.lower() or not isinstance(data.get("emotes"), list)):
+            raise SevenTVError("invalid_metadata")
+        items = data["emotes"]
+        if len(items) > self.limits.max_elements:
+            raise SevenTVError("set_limit")
+        return tuple(_parse_emote(item, byte_limit, alias=item.get("name") if isinstance(item, dict) else None)
+                     for item in items)
 
-    if isinstance(payload.get("data"), dict):
-        return payload["data"]
+    async def download(self, emote: Emote, variant: Variant, destination: Path) -> int:
+        if (emote.id is None or not ID.fullmatch(emote.id) or variant not in emote.variants
+                or not FILE.fullmatch(variant.name) or variant.name.rsplit(".", 1)[1] != variant.format):
+            raise SevenTVError("invalid_metadata")
+        staging = destination.with_suffix(".part")
+        try:
+            await self._read(f"{CDN}/emote/{emote.id}/{variant.name}", self.limits.max_download_bytes, staging)
+            with staging.open("rb") as stream:
+                if not _matches_magic(stream.read(12), variant.format):
+                    raise SevenTVError("invalid_media")
+            size = staging.stat().st_size
+            staging.replace(destination)
+            return size
+        finally:
+            staging.unlink(missing_ok=True)
 
-    if isinstance(payload.get("emote"), dict):
-        return payload["emote"]
+    async def _read(self, url: str, limit: int, output: Path | None = None) -> bytes:
+        parsed = httpx.URL(url)
+        origin = parsed.host
+        if (parsed.scheme != "https" or origin not in {"api.7tv.app", "cdn.7tv.app"}
+                or parsed.port is not None or parsed.userinfo):
+            raise SevenTVError("invalid_origin")
+        try:
+            async with asyncio.timeout(self.limits.request_seconds):
+                for attempt in range(self.limits.retries + 1):
+                    delay = 0.25 * (2 ** attempt)
+                    try:
+                        async with self._stream(url, origin) as response:
+                            status = response.status_code
+                            if status == 200:
+                                return await self._body(response, limit, output)
+                            if 300 <= status < 400:
+                                raise SevenTVError("redirect")
+                            if status not in TRANSIENT:
+                                raise SevenTVError("not_found" if status == 404 else "http_error")
+                            delay = _retry_delay(response.headers.get("Retry-After"), delay)
+                            if status == 429 or "Retry-After" in response.headers:
+                                self._cooldown[origin] = max(self._cooldown.get(origin, 0), monotonic() + delay)
+                            last_error = "rate_limited" if status == 429 else "http_error"
+                    except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                        last_error = "network_error"
+                    if attempt == self.limits.retries:
+                        raise SevenTVError(last_error)
+                    if delay >= self.limits.request_seconds:
+                        raise SevenTVError(last_error)
+                    await asyncio.sleep(delay)
+        except TimeoutError as exc:
+            raise SevenTVError("network_deadline") from exc
+        raise AssertionError("Retry loop exhausted")
 
-    return payload if "host" in payload else None
+    @asynccontextmanager
+    async def _stream(self, url: str, origin: str):
+        while True:
+            wait = self._cooldown.get(origin, 0) - monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            await self._network_slots.acquire()
+            if self._cooldown.get(origin, 0) <= monotonic():
+                break
+            self._network_slots.release()
+        try:
+            async with self._http.stream("GET", url) as response:
+                yield response
+        finally:
+            self._network_slots.release()
+
+    @staticmethod
+    async def _body(response: httpx.Response, limit: int, output: Path | None) -> bytes:
+        length = response.headers.get("Content-Length")
+        if length is not None and (len(length) > 12 or not length.isascii() or not length.isdecimal()
+                                   or int(length) > limit):
+            raise SevenTVError("response_limit")
+        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise SevenTVError("content_encoding")
+        payload = bytearray()
+        count = 0
+        stream = output.open("wb") if output is not None else None
+        try:
+            async for chunk in response.aiter_raw(CHUNK_SIZE):
+                count += len(chunk)
+                if count > limit:
+                    raise SevenTVError("response_limit")
+                if stream is None:
+                    payload.extend(chunk)
+                else:
+                    stream.write(chunk)
+        finally:
+            if stream is not None:
+                stream.close()
+        if not count or (length is not None and count != int(length)):
+            raise SevenTVError("incomplete_body")
+        return bytes(payload)

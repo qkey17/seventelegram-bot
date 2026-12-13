@@ -13,7 +13,15 @@ __pycache__/
 
 # Virtual environments
 venv/
+.venv/
 .env/
+.env
+.env.*
+.secrets/
+.ssh/
+*.key
+*.pem
+.pytest_cache/
 
 # OS
 .DS_Store
@@ -27,3 +35,13 @@ magick.exe
 downloads/
 gifs/
 telegram_emotes/
+
+# Local review and benchmark outputs
+/experiments/artifacts/
+/experiments/stage2-artifacts/
+/experiments/stage3-artifacts/
+/experiments/stage4-artifacts/
+/experiments/stage4-acceptance/*.png
+/experiments/stage4-acceptance/*.webp
+/experiments/stage4-acceptance/*.webm
+/7tg-stage1-review.zip

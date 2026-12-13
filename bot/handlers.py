@@ -1,583 +1,213 @@
-from __future__ import annotations
+"""Telegram adapter for the local job scheduler."""
 
 import asyncio
-import shutil
-import threading
-import time
-import zipfile
-from dataclasses import dataclass, field
+import hashlib
+import json
+import logging
 from pathlib import Path
-from typing import Any
+import re
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
-from config import CDN_BASE, SAVE_ROOT
-from converter.converter import ConversionCancelled, convert_to_telegram_format, convert_webp_to_webm
-from seven_tv.api import get_best_file_info
-from downloader.downloader import download_file
-from seven_tv.api import (
-    extract_emote_id,
-    extract_set_id,
-    fetch_emote,
-    fetch_emote_list,
-    unwrap_emote,
-)
-from utils.filenames import safe_name
+from jobs.results import DeliveryLimit, archive_part, plan
+from jobs.scheduler import RESOURCE_WAIT_NOTICE_SECONDS, Job, JobResult, SubmissionError, blocking
+from seven_tv.api import parse_link
 
-CANCEL_CALLBACK_DATA = "cancel_job"
-FINAL_SUMMARY_LIMIT = 20
+SCHEDULER_KEY = "scheduler"
+CANCEL_PREFIX = "7tg:cancel:"
+CANCEL_PATTERN = re.compile(r"^(?:cancel_job|7tg:cancel:[0-9a-f]{32})$")
 
-
-@dataclass
-class JobState:
-    kind: str
-    cancel_event: threading.Event
-    status_msg: Any
-    task: asyncio.Task | None = None
-    ui_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
-    finished: bool = False
-    total: int = 0
-    sent: int = 0
-    errors: int = 0
-    skipped_items: list[tuple[str, str]] = field(default_factory=list, repr=False)
-
-
-SET_WORKER_COUNT = 3
-
-
-@dataclass(frozen=True)
-class EmoteTask:
-    name: str
-    url: str
-    webp_path: Path
-    webm_path: Path
-    source_size: int = 0
-
-
-_ACTIVE_JOBS: dict[int, JobState] = {}
+STATUSES = {
+    "metadata": "Задание принято. Получаю данные из 7TV",
+    "waiting_disk": "Ожидаю свободные ресурсы",
+    "queued": "Задание в очереди",
+    "downloading": "Скачиваю эмоут",
+    "waiting_conversion": "Ожидаю свободные ресурсы",
+    "converting": "Конвертирую эмоут",
+    "waiting_delivery": "Результаты готовы. Ожидаю отправку",
+    "delivery_expired": "Срок отправки истёк",
+}
+SUBMISSION_MESSAGES = {
+    "owner_busy": "У вас уже есть незавершённое задание.",
+    "queue_full": "Очередь занята. Попробуйте немного позже.",
+    "storage_error": "Не удалось создать временный каталог.",
+    "unavailable": "Обработка сейчас недоступна.",
+    "rate_limited": "Вы недавно создали задание. Попробуйте немного позже.",
+    "repeat_limited": "Эта ссылка недавно обрабатывалась. Попробуйте немного позже.",
+    "sets_busy": "Достигнут временный предел обработки наборов. Попробуйте позже.",
+}
+JOB_ERRORS = {
+    "disk_limit": "Набор превышает доступный дисковый бюджет.",
+    "set_limit": "В наборе слишком много элементов.",
+    "not_found": "7TV не нашёл указанную ссылку.",
+    "invalid_metadata": "7TV вернул неподдерживаемые сведения.",
+    "deadline": "Истекло время обработки задания.",
+    "storage_error": "Обработка остановлена из-за ошибки временного хранилища.",
+    "resource_unavailable": "Обработка сейчас недоступна.",
+}
+INTRO = ("7TG превращает эмоуты 7TV в файлы для эмодзи Telegram. "
+         "Пришлите прямую ссылку 7tv.app/emotes/… или 7tv.app/emote-sets/…. "
+         "Эмоут придёт документом, набор — одним или несколькими ZIP-архивами.")
+LOG = logging.getLogger(__name__)
 
 
-def cancel_markup() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("ОТМЕНА", callback_data=CANCEL_CALLBACK_DATA)]])
+def _digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-async def _edit_status(status_msg, text: str, active: bool = True):
-    try:
-        await status_msg.edit_text(text, reply_markup=cancel_markup() if active else None)
-    except Exception:
-        pass
+def _receipt(path, record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, ensure_ascii=True) + "\n")
 
 
-async def _update_job_status(job: JobState, text: str, active: bool = True, force: bool = False) -> None:
-    if job.finished and not force:
-        return
-    if job.cancel_event.is_set() and not force:
-        return
+class TelegramJob:
+    def __init__(self, message, archive_limit: int, seconds=600, receipts=None):
+        self.origin = message
+        self.status_message = None
+        self.last_text = None
+        self.archive_limit = archive_limit
+        self.seconds = seconds
+        self.receipts = receipts
 
-    async with job.ui_lock:
-        if job.finished and not force:
-            return
+    async def _status(self, text, markup=None) -> None:
+        if self.status_message is None:
+            self.status_message = await self.origin.reply_text(text, reply_markup=markup)
+        else:
+            await self.status_message.edit_text(text, reply_markup=markup)
+        self.last_text = text
+
+    async def notify(self, job: Job) -> None:
+        state = ("Отмена запрошена" if job.stopped.is_set() and not job.processing_done.is_set()
+                 else STATUSES.get(job.status, "Обрабатываю"))
+        if (job.status == "waiting_conversion" and not job.stopped.is_set()
+                and asyncio.get_running_loop().time() - job.status_since < RESOURCE_WAIT_NOTICE_SECONDS):
+            state = "Обрабатываю набор" if job.target.kind == "set" else "Обрабатываю эмоут"
+        text = f"{state}.\nОбработано: {len(job.outcomes)} из {len(job.items)}." if job.items else f"{state}."
+        markup = None if job.stopped.is_set() or job.processing_done.is_set() else InlineKeyboardMarkup([[
+            InlineKeyboardButton("Отменить", callback_data=f"{CANCEL_PREFIX}{job.id}")
+        ]])
+        if text != self.last_text:
+            await self._status(text, markup)
+
+    async def deliver(self, result: JobResult, directory: Path) -> str:
+        sent = total = 0
+        state = "no_files"
         try:
-            await job.status_msg.edit_text(
-                text,
-                reply_markup=cancel_markup() if active and not job.cancel_event.is_set() and not job.finished else None,
-            )
-        except Exception:
-            pass
-
-
-def _build_zip(webm_dir: Path, zip_path: Path, cancel_event: threading.Event | None = None) -> None:
-    # Important: do not stop packing already-created files when cancel is set.
-    # Cancel should affect the processing pipeline, but not make the partial archive empty.
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(webm_dir.glob("*.webm")):
-            if not f.exists() or f.stat().st_size <= 0:
-                continue
-            z.write(f, f.name)
-
-
-async def _send_zip_archive(
-    update: Update,
-    webm_dir: Path,
-    zip_path: Path,
-    filename: str,
-    cancel_event: threading.Event | None = None,
-) -> bool:
-    await asyncio.to_thread(_build_zip, webm_dir, zip_path, cancel_event)
-    if zip_path.exists() and zip_path.stat().st_size > 0:
-        with zip_path.open("rb") as archive:
-            await update.message.reply_document(archive, filename=filename)
-        return True
-    return False
-
-
-def _format_summary(title: str, total: int, sent: int, skipped_items: list[tuple[str, str]]) -> str:
-    lines = [
-        title,
-        f"Всего: {total}",
-        f"Отправлено: {sent}",
-        f"Ошибки: {len(skipped_items)}",
-    ]
-
-    if skipped_items:
-        lines.append("")
-        lines.append("Ошибки:")
-        for name, reason in skipped_items[:FINAL_SUMMARY_LIMIT]:
-            lines.append(f"• {name} — {reason}")
-        rest = len(skipped_items) - FINAL_SUMMARY_LIMIT
-        if rest > 0:
-            lines.append(f"… и ещё {rest}")
-
-    return "\n".join(lines)
-
-
-def _job_exists(chat_id: int) -> bool:
-    return chat_id in _ACTIVE_JOBS
-
-
-def _unique_name(base_name: str, used_names: dict[str, int]) -> str:
-    key = base_name.casefold()
-    used_names[key] = used_names.get(key, 0) + 1
-    if used_names[key] == 1:
-        return base_name
-    return f"{base_name}{used_names[key]}"
-
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message is None:
-        return
-
-    text = (update.message.text or "").strip()
-
-    set_id = extract_set_id(text)
-    if set_id:
-        await handle_emote_set(update, context, set_id)
-        return
-
-    emote_id = extract_emote_id(text)
-    if emote_id:
-        await handle_single_emote(update, context, emote_id)
-
-
-async def handle_emote_set(update: Update, context: ContextTypes.DEFAULT_TYPE, set_id: str):
-    chat_id = update.effective_chat.id if update.effective_chat else update.effective_user.id
-    if _job_exists(chat_id):
-        await update.message.reply_text("⏳ Уже идёт обработка. Сначала нажми ОТМЕНА.")
-        return
-
-    cancel_event = threading.Event()
-    status_msg = await update.message.reply_text("⏳ Подготовка...", reply_markup=cancel_markup())
-    job = JobState(kind="set", cancel_event=cancel_event, status_msg=status_msg)
-    _ACTIVE_JOBS[chat_id] = job
-
-    task = asyncio.create_task(_process_emote_set_job(update, context, set_id, chat_id, job))
-    job.task = task
-
-
-async def handle_single_emote(update: Update, context: ContextTypes.DEFAULT_TYPE, emote_id: str):
-    chat_id = update.effective_chat.id if update.effective_chat else update.effective_user.id
-    if _job_exists(chat_id):
-        await update.message.reply_text("⏳ Уже идёт обработка. Сначала нажми ОТМЕНА.")
-        return
-
-    cancel_event = threading.Event()
-    status_msg = await update.message.reply_text("⏳ Подготовка...", reply_markup=cancel_markup())
-    job = JobState(kind="single", cancel_event=cancel_event, status_msg=status_msg)
-    _ACTIVE_JOBS[chat_id] = job
-
-    task = asyncio.create_task(_process_single_emote_job(update, context, emote_id, chat_id, job))
-    job.task = task
-
-
-
-async def _process_emote_set_job(update: Update, context: ContextTypes.DEFAULT_TYPE, set_id: str, chat_id: int, job: JobState):
-    status_msg = job.status_msg
-    cancel_event = job.cancel_event
-    work_dir = SAVE_ROOT / set_id
-    work_dir.mkdir(exist_ok=True)
-    webm_dir = work_dir / "telegram_emotes"
-    webm_dir.mkdir(exist_ok=True)
-    zip_path = SAVE_ROOT / f"{set_id}.zip"
-
-    skipped_downloads: list[tuple[str, str]] = []
-    skipped_convert: list[tuple[str, str]] = []
-    skipped_download_count = 0
-    skipped_convert_count = 0
-    downloaded = 0
-    converted = 0
-    total = 0
-
-    status_lock = asyncio.Lock()
-    worker_state: dict[int, str] = {}
-    last_status_update = 0.0
-
-    async def set_status(text: str, active: bool = True, force: bool = False) -> None:
-        nonlocal last_status_update
-        now = time.monotonic()
-        if not force and now - last_status_update < 0.4:
-            return
-        last_status_update = now
-        async with status_lock:
-            await _update_job_status(job, text, active=active, force=force)
-
-    def render_status(phase: str) -> str:
-        active_lines = [f"• {worker_id + 1}: {state}" for worker_id, state in sorted(worker_state.items()) if state and state != "—"]
-        active_block = "\n".join(active_lines) if active_lines else "—"
-        return (
-            f"{phase}\n"
-            f"Всего: {total}\n"
-            f"Конвертировано: {converted}/{total}\n"
-            f"Ошибки: {skipped_download_count + skipped_convert_count}\n"
-            f"Активные процессы:\n{active_block}"
-        )
-
-    def sync_job_stats() -> None:
-        job.total = total
-        job.sent = converted
-        job.errors = skipped_download_count + skipped_convert_count
-        job.skipped_items = skipped_downloads + skipped_convert
-
-    try:
-        data = await asyncio.to_thread(fetch_emote_list, set_id)
-        if not data or "emotes" not in data:
-            await set_status("Ошибка получения списка эмоутов.", active=False)
-            return
-
-        emotes = list(data["emotes"])
-        total = len(emotes)
-        sync_job_stats()
-
-        tasks: list[EmoteTask] = []
-        used_names: dict[str, int] = {}
-
-        await set_status(f"📥 Подготовка списка эмоутов...\nВсего: {total}\nКонвертировано: 0/{total}\nОшибки: 0\nАктивные процессы:\n—")
-
-        for index, emote in enumerate(emotes, 1):
-            if cancel_event.is_set():
-                break
-
-            emote_data = unwrap_emote(emote)
-            if not emote_data:
-                skipped_download_count += 1
-                skipped_downloads.append((f"эмоут #{index}", "не удалось прочитать данные"))
-                sync_job_stats()
-                continue
-
-            base_name = safe_name(emote_data.get("name", f"emote_{index}"))
-            name = _unique_name(base_name, used_names)
-            emote_id = emote_data.get("id")
-            files = emote_data.get("host", {}).get("files", [])
-            best_file = get_best_file_info(files)
-
-            if not best_file or not emote_id:
-                skipped_download_count += 1
-                skipped_downloads.append((name, "нет WEBP-файла или id"))
-                sync_job_stats()
-                continue
-
-            url = CDN_BASE.format(id=emote_id, file=best_file.get("name"))
-            save_path = work_dir / f"{name}.webp"
-            out_path = webm_dir / f"{name}.webm"
-            tasks.append(
-                EmoteTask(
-                    name=name,
-                    url=url,
-                    webp_path=save_path,
-                    webm_path=out_path,
-                    source_size=int(best_file.get("size", 0) or 0),
-                )
-            )
-
-        tasks.sort(key=lambda task: task.source_size)
-
-        if not tasks and not cancel_event.is_set():
-            skipped_items = skipped_downloads + skipped_convert
-            await set_status(_format_summary("Не удалось собрать итоговый файл.", total, 0, skipped_items), active=False)
-            return
-
-        queue: asyncio.Queue[EmoteTask | None] = asyncio.Queue()
-
-        async def producer() -> None:
-            try:
-                for task in tasks:
-                    if cancel_event.is_set():
-                        break
-                    await queue.put(task)
-            finally:
-                for _ in range(SET_WORKER_COUNT):
-                    await queue.put(None)
-
-        async def worker(worker_id: int) -> None:
-            nonlocal downloaded, converted, skipped_download_count, skipped_convert_count
-
-            while True:
-                item = await queue.get()
-                if item is None:
-                    worker_state[worker_id] = "—"
-                    return
-
-                if cancel_event.is_set():
-                    worker_state[worker_id] = "—"
-                    if item.webp_path.exists():
-                        try:
-                            item.webp_path.unlink()
-                        except Exception:
-                            pass
-                    return
-
-                worker_state[worker_id] = f"📥 {item.name}"
-                await set_status(render_status("⚙️ Обработка эмоутов..."))
-
-                ok = await asyncio.to_thread(download_file, item.url, item.webp_path, cancel_event)
-                if cancel_event.is_set():
-                    if item.webp_path.exists():
-                        try:
-                            item.webp_path.unlink()
-                        except Exception:
-                            pass
-                    worker_state[worker_id] = "—"
-                    return
-
-                if not ok:
-                    skipped_download_count += 1
-                    skipped_downloads.append((item.name, "ошибка скачивания"))
-                    sync_job_stats()
-                    worker_state[worker_id] = "—"
-                    await set_status(render_status("⚙️ Обработка эмоутов..."))
-                    continue
-
-                downloaded += 1
-                job.sent = converted
-                job.errors = skipped_download_count + skipped_convert_count
-                job.skipped_items = skipped_downloads + skipped_convert
-                worker_state[worker_id] = f"🎬 {item.name}"
-                await set_status(render_status("⚙️ Обработка эмоутов..."))
-
-                try:
-                    ok, reason = await asyncio.to_thread(convert_webp_to_webm, item.webp_path, item.webm_path, cancel_event, item.source_size)
-                except ConversionCancelled:
-                    worker_state[worker_id] = "—"
-                    if item.webp_path.exists():
-                        try:
-                            item.webp_path.unlink()
-                        except Exception:
-                            pass
-                    return
-                except Exception as exc:
-                    ok = False
-                    reason = f"неожиданная ошибка: {exc}"
-
-                if ok:
-                    converted += 1
-                else:
-                    skipped_convert_count += 1
-                    skipped_convert.append((item.name, reason or "неизвестная ошибка"))
-                sync_job_stats()
-
-                if item.webp_path.exists():
+            async with asyncio.timeout(self.seconds):
+                parts, info = await blocking(plan, result, directory, self.archive_limit)
+                total = len(parts)
+                if total:
                     try:
-                        item.webp_path.unlink()
-                    except Exception:
+                        async with asyncio.timeout(4):
+                            await self._status("Отправляю результаты.")
+                    except (TelegramError, TimeoutError):
                         pass
-
-                worker_state[worker_id] = "—"
-                await set_status(render_status("⚙️ Обработка эмоутов..."))
-
-        worker_tasks = [asyncio.create_task(worker(i)) for i in range(SET_WORKER_COUNT)]
-        await asyncio.gather(producer(), *worker_tasks)
-
-        webm_files = sorted(webm_dir.glob("*.webm"))
-        skipped_items = skipped_downloads + skipped_convert
-        sync_job_stats()
-
-        if cancel_event.is_set():
-            if not webm_files:
-                await set_status(_format_summary("⛔ Отмена. Готовых WEBM нет.", total, 0, skipped_items), active=False)
-                return
-
-            await set_status("📦 Архивирую готовые WEBM...")
-            sent = await _send_zip_archive(update, webm_dir, zip_path, f"{set_id}.zip", cancel_event=cancel_event)
-            if sent:
-                await set_status(
-                    _format_summary("⛔ Отмена выполнена. Частичный архив отправлен.", total, len(webm_files), skipped_items),
-                    active=False,
-                )
-            else:
-                await set_status(_format_summary("⛔ Отмена. Архив не удалось собрать.", total, 0, skipped_items), active=False)
-            return
-
-        if converted <= 0:
-            await set_status(_format_summary("Не удалось собрать итоговый файл.", total, 0, skipped_items), active=False)
-            return
-
-        await set_status(f"📦 Упаковываю архив...\nWEBM: {converted}\nОшибки: {skipped_convert_count}")
-        sent = await _send_zip_archive(update, webm_dir, zip_path, f"{set_id}.zip", cancel_event=cancel_event)
-        if not sent:
-            await set_status(_format_summary("Не удалось собрать итоговый файл.", total, converted, skipped_items), active=False)
-            return
-
-        await set_status(_format_summary("✅ Готово!", total, converted, skipped_items), active=False)
-    except Exception as exc:
-        await _update_job_status(job, f"Ошибка обработки: {exc}", active=False, force=True)
-    finally:
-        job.finished = True
-        _ACTIVE_JOBS.pop(chat_id, None)
+                for index, files in enumerate(parts, 1):
+                    bundled = result.target.kind == "set"
+                    file = (await archive_part(result, directory, files, info, index, total, self.archive_limit)
+                            if bundled else files[0])
+                    try:
+                        digest = await blocking(_digest, file.path) if self.receipts else None
+                        caption = (f"Часть {index} из {total}." if total > 1 else
+                                   "Анимация сокращена до первых трёх секунд."
+                                   if not bundled and any(item.truncated for item in result.items) else None)
+                        with file.path.open("rb") as stream:
+                            document = InputFile(stream, filename=file.name, read_file_handle=False)
+                            reply = await self.origin.reply_document(document, caption=caption,
+                                                                     disable_content_type_detection=True, connect_timeout=8,
+                                                                     read_timeout=30, write_timeout=60, pool_timeout=5)
+                        sent += 1
+                        if self.receipts:
+                            try:
+                                await blocking(_receipt, self.receipts, {"name": file.name, "size": file.size,
+                                               "sha256": digest, "file_id": reply.document.file_id})
+                            except (AttributeError, OSError):
+                                LOG.warning("Telegram acceptance receipt was not recorded")
+                        if bundled:
+                            for original in files:
+                                original.path.unlink()
+                    finally:
+                        if bundled:
+                            file.path.unlink(missing_ok=True)
+                state = "sent" if total else "no_files"
+        except DeliveryLimit:
+            state = "archive_limit"
+        except (TelegramError, TimeoutError, OSError, ValueError):
+            state = "delivery_error"
+        counts = result.counts
+        if result.status == "cancelled":
+            title = JOB_ERRORS.get(result.code, "Задание отменено.")
+        elif result.status == "failed":
+            title = JOB_ERRORS.get(result.code, "Не удалось получить или подготовить данные 7TV.")
+        else:
+            title = "Обработка завершена."
+        if state == "archive_limit":
+            delivery = "\nОдин из файлов с манифестом превышает предел размера архива."
+        elif sent < total:
+            delivery = f"\nПодтверждена отправка: {sent} из {total}. Следующая отправка не подтверждена."
+        elif total:
+            delivery = f"\nОтправлено: {sent} из {total}."
+        elif state == "delivery_error":
+            delivery = "\nНе удалось подготовить файлы к отправке."
+        else:
+            delivery = "\nГотовых файлов нет."
+        summary = (f"{title}\nГотово: {counts['success']}. Ошибок: {counts['failed']}."
+                   f"\nОтменено: {counts['cancelled']}. Не обработано: {counts['unprocessed']}.{delivery}")
         try:
-            shutil.rmtree(work_dir)
-        except Exception:
+            async with asyncio.timeout(4):
+                await self._status(summary)
+        except (TelegramError, TimeoutError):
+            # A status edit failure after a successful upload must not
+            # reclassify the document as undelivered.
             pass
-        try:
-            zip_path.unlink()
-        except Exception:
-            pass
+        outcome = "partial" if 0 < sent < total else "sent" if sent and sent == total else state
+        video_bytes = max((item.bytes for item in result.items if item.format == "webm" and item.state == "success"),
+                          default=0) if outcome == "sent" else 0
+        LOG.info("telegram_delivery kind=%s status=%s outcome=%s documents=%d video_max_bytes=%d",
+                 result.target.kind, result.status, outcome, sent, video_bytes)
+        return outcome
 
 
-async def _process_single_emote_job(update: Update, context: ContextTypes.DEFAULT_TYPE, emote_id: str, chat_id: int, job: JobState):
-    status_msg = job.status_msg
-    cancel_event = job.cancel_event
-    work_dir = SAVE_ROOT / emote_id
-    work_dir.mkdir(exist_ok=True)
-    zip_path = SAVE_ROOT / f"{emote_id}.zip"
-    skipped_items: list[tuple[str, str]] = []
-    job.total = 1
-    job.sent = 0
-    job.errors = 0
-    job.skipped_items = skipped_items
-
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if message is None or user is None or chat is None:
+        return
+    text = message.text or ""
+    target = parse_link(text)
+    if target is None:
+        if "7tv.app" in text:
+            await message.reply_text("Пришлите прямую HTTPS-ссылку на эмоут или набор 7TV.")
+        return
+    scheduler = context.application.bot_data[SCHEDULER_KEY]
+    settings = context.application.bot_data.get("settings")
+    presenter = TelegramJob(message, scheduler.limits.max_archive_bytes, scheduler.limits.result_seconds,
+                            settings.receipts if settings else None)
     try:
-        payload = await asyncio.to_thread(fetch_emote, emote_id)
-        emote = unwrap_emote(payload)
-        if not emote:
-            await _update_job_status(job, "Ошибка получения эмоута.", active=False, force=True)
-            return
-
-        name = safe_name(emote.get("name", emote_id))
-        files = emote.get("host", {}).get("files", [])
-        best_file = get_best_file_info(files)
-
-        if not best_file:
-            await _update_job_status(job, "У эмоута нет WEBP-файла.", active=False, force=True)
-            return
-
-        await _update_job_status(
-            job,
-            "📥 Скачивание эмоута...\nВсего: 1\nКонвертировано: 0/1\nОшибки: 0\nТекущий: 1/1",
-            active=True,
-        )
-
-        url = CDN_BASE.format(id=emote_id, file=best_file.get("name"))
-        save_path = work_dir / f"{name}.webp"
-
-        download_ok = await asyncio.to_thread(download_file, url, save_path, cancel_event)
-        if not download_ok:
-            if cancel_event.is_set():
-                summary = _format_summary("⛔ Отмена запрошена...\nОжидание завершения текущих задач...", 1, 0, skipped_items)
-                await _update_job_status(job, summary, active=False, force=True)
-                return
-            skipped_items.append((name, "ошибка скачивания"))
-            job.errors = len(skipped_items)
-            job.skipped_items = skipped_items
-            summary = _format_summary("Не удалось скачать эмоут.", 1, 0, skipped_items)
-            await _update_job_status(job, summary, active=False, force=True)
-            return
-
-        if not cancel_event.is_set():
-            await _update_job_status(
-                job,
-                "🎬 Конвертация в WEBM...\nВсего: 1\nКонвертировано: 0/1\nОшибки: 0\nТекущий: 1/1",
-                active=True,
-            )
-
-        webm_dir, converted, skipped_convert_count, skipped_convert = await convert_to_telegram_format(
-            work_dir,
-            status_msg,
-            cancel_event=cancel_event,
-            reply_markup=cancel_markup(),
-        )
-        webm_files = sorted(webm_dir.glob("*.webm"))
-        skipped_items.extend(skipped_convert)
-
-        if cancel_event.is_set():
-            if not webm_files:
-                summary = _format_summary("⛔ Отмена. Готовых WEBM нет.", 1, 0, skipped_items)
-                await _update_job_status(job, summary, active=False, force=True)
-                return
-
-            await _update_job_status(job, "📦 Архивирую готовый WEBM...", active=False, force=True)
-            sent = await _send_zip_archive(update, webm_dir, zip_path, f"{name}.zip", cancel_event=cancel_event)
-            if sent:
-                summary = _format_summary(
-                    "⛔ Отмена выполнена. Частичный архив отправлен.",
-                    1,
-                    len(webm_files),
-                    skipped_items,
-                )
-                await _update_job_status(job, summary, active=False, force=True)
-            else:
-                summary = _format_summary("⛔ Отмена. Архив не удалось собрать.", 1, 0, skipped_items)
-                await _update_job_status(job, summary, active=False, force=True)
-            return
-
-        if not webm_files:
-            summary = _format_summary("Не удалось собрать итоговый файл.", 1, 0, skipped_items)
-            await _update_job_status(job, summary, active=False, force=True)
-            return
-
-        result_file = webm_files[0]
-        with result_file.open("rb") as f:
-            await update.message.reply_document(f, filename=result_file.name)
-
-        job.sent = converted
-        job.errors = len(skipped_items)
-        job.skipped_items = skipped_items
-        summary = _format_summary("✅ Готово!", 1, converted, skipped_items)
-        await _update_job_status(job, summary, active=False, force=True)
-    except Exception as exc:
-        await _update_job_status(job, f"Ошибка обработки: {exc}", active=False, force=True)
-    finally:
-        job.finished = True
-        _ACTIVE_JOBS.pop(chat_id, None)
-        try:
-            shutil.rmtree(work_dir)
-        except Exception:
-            pass
-        try:
-            zip_path.unlink()
-        except Exception:
-            pass
+        scheduler.submit(user.id, chat.id, target, notify=presenter.notify, deliver=presenter.deliver,
+                         delivery_grace=5)
+    except SubmissionError as exc:
+        await message.reply_text(SUBMISSION_MESSAGES.get(str(exc), "Задание не принято."))
 
 
-async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
+async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, chat = update.callback_query, update.effective_chat
     if query is None:
         return
-
-    await query.answer()
-    chat = query.message.chat if query.message else None
-    if chat is None:
-        return
-
-    job = _ACTIVE_JOBS.get(chat.id)
-    if job is None:
-        try:
-            await query.message.edit_text("⛔ Отмена недоступна: задача уже завершена.", reply_markup=None)
-        except Exception:
-            pass
-        return
-
-    job.cancel_event.set()
-
-    try:
-        summary = _format_summary("⛔ Отмена.", job.total, job.sent, job.skipped_items)
-        await _update_job_status(job, summary, active=False, force=True)
-    except Exception:
-        pass
+    data = query.data
+    cancelled = False
+    if (chat is not None and isinstance(data, str) and data.startswith(CANCEL_PREFIX)
+            and CANCEL_PATTERN.fullmatch(data)):
+        scheduler = context.application.bot_data[SCHEDULER_KEY]
+        cancelled = scheduler.cancel(data[len(CANCEL_PREFIX):], query.from_user.id, chat.id)
+    await query.answer("Отмена запрошена." if cancelled else "Задание уже недоступно или принадлежит другому пользователю.")
+    LOG.info("telegram_cancel accepted=%s", cancelled)
 
 
-def about_text() -> str:
-    return "Принимает только полные ссылки на\nemote-set или single emote.\n\nemote-set:\nhttps://7tv.app/emote-sets/xxxxxxxxxxxx\n\nsingle emote:\nhttps://7tv.app/emotes/xxxxxxxxxxxx"
-
-
-async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(about_text())
+async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_message is not None:
+        await update.effective_message.reply_text(INTRO)
+        LOG.info("telegram_info_reply")

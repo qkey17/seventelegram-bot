@@ -1,0 +1,166 @@
+{
+  "all_samples": {
+    "samples": 2929,
+    "observation_seconds": 899.764,
+    "min_ram_bytes": 427892736,
+    "min_disk_available_bytes": 19135623168,
+    "max_7tg_spool_bytes": 11234909,
+    "mp4_observed_max_bytes": 1047754456,
+    "mp4_samples_with_read_progress": 160,
+    "mp4_observation_windows": [
+      {
+        "first": 554.774,
+        "last": 810.514,
+        "bytes": 1047754456,
+        "min_ram_bytes": 432082944,
+        "progress_samples": 160,
+        "concurrent_media_samples": 461,
+        "max_current_by_group": {
+          "7tg": 201674752,
+          "tcd": 227942400,
+          "local_api": 134238208
+        }
+      }
+    ],
+    "confirmed_overlap_seconds_sampled": 45.147,
+    "external_tcp_overlap_seconds_sampled": 75.194,
+    "external_tcp_overlap_acknowledged_bytes": 449346772,
+    "7tg_media_samples": 926,
+    "7tg_media_samples_with_7tg_slot": 926,
+    "7tg_media_samples_with_tcd_slot": 0,
+    "tcd_slot_samples": 854,
+    "memory_pressure_final": [
+      "some avg10=0.00 avg60=0.20 avg300=2.54 total=1270110661",
+      "full avg10=0.00 avg60=0.15 avg300=1.86 total=1119572229"
+    ],
+    "groups": {
+      "7tg": {
+        "observed_current_max": 201674752,
+        "kernel_peak_read_at_end": 201912320,
+        "cpu_seconds": 260.125077,
+        "event_deltas": {
+          "low": 0,
+          "high": 3020,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      },
+      "tcd": {
+        "observed_current_max": 459071488,
+        "kernel_peak_read_at_end": 459948032,
+        "cpu_seconds": 286.032059,
+        "event_deltas": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      },
+      "local_api": {
+        "observed_current_max": 134238208,
+        "kernel_peak_read_at_end": 136245248,
+        "cpu_seconds": 34.854866,
+        "event_deltas": {
+          "low": 0,
+          "high": 77,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        }
+      }
+    },
+    "guard": []
+  },
+  "minimum_large_file_bytes": 800000000,
+  "large_mp4": {
+    "max_bytes": 1047754456,
+    "windows": [
+      {
+        "first": 616.474,
+        "last": 810.514,
+        "bytes": 1047754456,
+        "min_ram_bytes": 432082944,
+        "progress_samples": 35,
+        "concurrent_media_samples": 315,
+        "max_current_by_group": {
+          "7tg": 201674752,
+          "tcd": 85221376,
+          "local_api": 133988352
+        }
+      }
+    ],
+    "read_overlap_seconds": 8.765,
+    "tcp_overlap_seconds": 75.194,
+    "tcp_overlap_acknowledged_bytes": 449346772,
+    "post_normal_close": [
+      {
+        "seconds_after_last_large_descriptor": 10,
+        "actual_elapsed_seconds": 10.181,
+        "large_descriptor_still_visible": false,
+        "local_api_memory_before": 96935936,
+        "local_api_memory_after": 38326272,
+        "local_api_cpu_seconds": 0.1425,
+        "external_acknowledged_bytes": 271224
+      },
+      {
+        "seconds_after_last_large_descriptor": 30,
+        "actual_elapsed_seconds": 30.041,
+        "large_descriptor_still_visible": false,
+        "local_api_memory_before": 96935936,
+        "local_api_memory_after": 38313984,
+        "local_api_cpu_seconds": 0.2714,
+        "external_acknowledged_bytes": 272512
+      },
+      {
+        "seconds_after_last_large_descriptor": 60,
+        "actual_elapsed_seconds": 60.051,
+        "large_descriptor_still_visible": false,
+        "local_api_memory_before": 96935936,
+        "local_api_memory_after": 38301696,
+        "local_api_cpu_seconds": 0.4656,
+        "external_acknowledged_bytes": 273892
+      }
+    ]
+  },
+  "production_sha": "f92dfa8d688fd24696bf041034e616961d14784b",
+  "locally_tested_release": "728acf2f614543c4acf3ed99b1b47fcff808a82d",
+  "workload": {
+    "set_id": "01GBR7BNWR0003SYPQPW4C8XPC",
+    "items": 87,
+    "acquired": 87,
+    "released": 87,
+    "operation_errors": 2,
+    "set_zips_confirmed_by_api": 1,
+    "max_slot_wait_seconds": 90.384,
+    "max_slot_hold_seconds": 20.298
+  },
+  "memory_pressure_peaks": {
+    "whole": {
+      "some_avg10_pct": 49.5,
+      "full_avg10_pct": 41.66,
+      "at_full_peak_slot_owner": "tcd",
+      "at_full_peak_mp4_bytes": 0,
+      "at_full_peak_7tg_media": false
+    },
+    "large_mp4": {
+      "some_avg10_pct": 6.36,
+      "full_avg10_pct": 3.81
+    }
+  },
+  "client_cancellation": {
+    "status": "NOT VERIFIED",
+    "reason": "The owner observed no cancel control during ordinary TCD video transmission"
+  },
+  "capture": {
+    "entry_ram_kib": 497664,
+    "entry_disk_bytes": 21277806592,
+    "required_new_probe_ram_mib": 225,
+    "threshold_for_large_mp4_bytes": 800000000
+  },
+  "method": "Stage 6.3.1 Oracle observer, PID/slot attribution; window includes preparation and post-close; TCP counter deltas are aggregate for Local Bot API"
+}

@@ -1,0 +1,66 @@
+[Unit]
+Description=7TG Converter
+Wants=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service
+StartLimitIntervalSec=180
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=50s
+User=seventg
+Group=seventg
+SupplementaryGroups=tcd-7tg
+WorkingDirectory=/var/lib/7tg
+StateDirectory=7tg
+StateDirectoryMode=0700
+EnvironmentFile=/etc/7tg/access.env
+LoadCredential=telegram-token:/etc/7tg/telegram-token
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=TG7_RESOURCE_MODE=required
+Environment=TG7_RESOURCE_COOLDOWN_SECONDS=1
+Environment=TG7_JOBS_WORKERS=1
+Environment=TG7_JOBS_DISK_BYTES=536870912
+Environment=TG7_JOBS_JOB_SECONDS=5400
+Environment=TG7_JOBS_MAX_ARCHIVE_BYTES=49000000
+Environment=TG7_SPOOL=/var/lib/7tg/queue
+Environment=TG7_CONVERSION_TIMEOUT_SECONDS=20
+Environment=TG7_CONVERSION_COLOR_SAMPLING=420
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/7tg/run.py
+
+CPUQuota=100%
+CPUWeight=25
+MemoryHigh=192M
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=48
+LimitNOFILE=512
+TimeoutStopSec=45s
+KillMode=control-group
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10s
+
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/run/tcd-7tg/resource.lock
+InaccessiblePaths=-/run/dbus -/run/docker.sock -/run/containerd -/run/podman -/run/systemd/private -/run/user -/var/lib/tdb-bot-api
+IPAddressAllow=127.0.0.53/32
+IPAddressDeny=localhost link-local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+
+[Install]
+WantedBy=multi-user.target

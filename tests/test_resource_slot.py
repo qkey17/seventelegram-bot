@@ -1,11 +1,12 @@
 """Admission, scheduler cancellation and Linux descriptor lifetime."""
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import Context
 import errno
 import os
 from pathlib import Path
+import selectors
 import shutil
 import signal
 import subprocess
@@ -20,7 +21,7 @@ from PIL import Image
 
 from converter._process import ConversionError, Deadline, media_slot_fd
 from converter.core import convert
-from jobs.resource_slot import FlockSlot, SlotSettings
+from jobs.resource_slot import DEMAND_NAME, FlockSlot, SlotSettings
 from jobs.scheduler import Limits, Scheduler, blocking
 from test_scheduler import Client, SET, SINGLE, fake_converter, item, until
 
@@ -38,6 +39,45 @@ class AdmissionSettingsTests(unittest.TestCase):
         for changes in ({"mode": ""}, {"warning_seconds": float("nan")}, {"cooldown_seconds": -1}):
             with self.assertRaises(ValueError):
                 SlotSettings(**changes)
+
+
+class PriorityLogicTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    @contextmanager
+    def fake_file(path):
+        yield 2, path.name, 3
+
+    async def test_cooldown_is_applied_to_v1_and_v2_demand_only(self):
+        for protocol in ("v1", "v2-demand", "v2"):
+            with self.subTest(protocol=protocol):
+                gate = FlockSlot(SlotSettings(protocol=protocol))
+                with patch.object(gate, "_open", self.fake_file), patch.object(gate, "_verify"), \
+                        patch.object(gate, "_exclusive", return_value=True) as lock:
+                    async with gate(asyncio.Event()):
+                        self.assertEqual(media_slot_fd.get(), "resource.lock")
+                    self.assertEqual(lock.call_count, 1 if protocol == "v1" else 3)
+                    if protocol == "v2":
+                        self.assertLessEqual(gate._next_acquire, monotonic())
+                    else:
+                        self.assertGreater(gate._next_acquire - monotonic(), 0.9)
+
+    async def test_second_check_declines_and_closes_main_descriptor(self):
+        closed = []
+        gate = FlockSlot(SlotSettings(protocol="v2"))
+
+        @contextmanager
+        def open_file(path):
+            try:
+                yield 2, path.name, 3
+            finally:
+                closed.append(path.name)
+
+        with ExitStack() as lease, patch.object(gate, "_open", open_file), patch.object(gate, "_verify"), \
+                patch.object(gate, "_exclusive", side_effect=[True, True, False]) as lock:
+            self.assertIsNone(gate._try_acquire(lease))
+            self.assertEqual(closed, [DEMAND_NAME, DEMAND_NAME, "resource.lock"])
+            self.assertEqual([call.args[0] for call in lock.call_args_list],
+                             [DEMAND_NAME, "resource.lock", DEMAND_NAME])
 
 
 class CancellationTests(unittest.IsolatedAsyncioTestCase):
@@ -156,15 +196,162 @@ class LinuxSlotTests(unittest.IsolatedAsyncioTestCase):
         self.path = directory / "resource.lock"
         self.path.touch()
         self.path.chmod(0o660)
+        self.demand = directory / DEMAND_NAME
+        self.demand.touch()
+        self.demand.chmod(0o660)
 
-    def slot(self, cooldown=0, warning=60, **owner):
-        return FlockSlot(SlotSettings(cooldown_seconds=cooldown, warning_seconds=warning), path=self.path,
+    def slot(self, cooldown=0, warning=60, protocol="v1", **owner):
+        return FlockSlot(SlotSettings(cooldown_seconds=cooldown, warning_seconds=warning, protocol=protocol),
+                         path=self.path,
                          uid=owner.get("uid", os.getuid()), gid=owner.get("gid", os.getgid()))
 
-    def probe(self, busy):
-        candidate = subprocess.run([sys.executable, str(WORKER), "probe", str(self.path)],
+    def probe(self, busy, path=None):
+        candidate = subprocess.run([sys.executable, str(WORKER), "probe", str(path or self.path)],
                                    capture_output=True, timeout=5)
         self.assertEqual(candidate.returncode, int(busy), candidate.stderr)
+
+    @staticmethod
+    def close_demand(process):
+        process.stdin.close()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=3)
+        process.stdout.close()
+
+    def hold_demand(self):
+        process = subprocess.Popen([sys.executable, str(WORKER), "demand", str(self.demand)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(self.close_demand, process)
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            self.assertTrue(selector.select(timeout=5))
+            self.assertEqual(process.stdout.readline(), b"ready\n")
+        return process
+
+    async def test_v2_modes_and_cooldown(self):
+        for protocol in ("v1", "v2-demand", "v2"):
+            with self.subTest(protocol=protocol):
+                gate = self.slot(cooldown=1, protocol=protocol)
+                async with gate(asyncio.Event()):
+                    self.probe(busy=True)
+                start = monotonic()
+                async with gate(asyncio.Event()):
+                    elapsed = monotonic() - start
+                if protocol == "v2":
+                    self.assertLess(elapsed, 0.5)
+                else:
+                    self.assertGreaterEqual(elapsed, 0.99)
+
+    async def test_demand_before_first_check_and_last_independent_holder(self):
+        first, second = self.hold_demand(), self.hold_demand()
+        # v1 continues to cooperate only via the main file.
+        async with self.slot()(asyncio.Event()):
+            self.probe(busy=True)
+        gate = self.slot(protocol="v2")
+        entered = asyncio.Event()
+
+        async def admit():
+            async with gate(asyncio.Event()):
+                entered.set()
+
+        task = asyncio.create_task(admit())
+        try:
+            await asyncio.sleep(0)
+            self.probe(busy=False)
+            self.close_demand(first)
+            self.assertFalse(entered.is_set())
+            self.probe(busy=True, path=self.demand)
+            self.close_demand(second)
+            await asyncio.wait_for(task, 2)
+            self.assertTrue(entered.is_set())
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_demand_appears_between_checks(self):
+        gate = self.slot(protocol="v2")
+        check = gate._demand_clear
+        demand = []
+
+        def publish():
+            clear = check()
+            if clear and not demand:
+                demand.append(self.hold_demand())
+            return clear
+
+        stopped = asyncio.Event()
+
+        async def admit():
+            async with gate(stopped):
+                self.fail("second check admitted despite published demand")
+
+        with patch.object(gate, "_demand_clear", side_effect=publish) as checks:
+            task = asyncio.create_task(admit())
+            await until(lambda: checks.call_count >= 2)
+            self.probe(busy=False)
+            stopped.set()
+            with self.assertRaises(ConversionError) as error:
+                await task
+        self.assertEqual(error.exception.code, "cancelled")
+
+    async def test_after_admission_demand_does_not_interrupt_or_leak(self):
+        gate = self.slot(protocol="v2")
+        initial = len(list(Path("/proc/self/fd").iterdir()))
+        async with gate(asyncio.Event()):
+            self.probe(busy=False, path=self.demand)
+            other = self.hold_demand()
+            self.probe(busy=True)
+            child = await blocking(Deadline(2, None).run, [sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+key = os.stat(sys.argv[1])
+assert all((p.stat().st_dev, p.stat().st_ino) != (key.st_dev, key.st_ino)
+           for p in Path('/proc/self/fd').iterdir() if p.exists())
+""", str(self.demand)])
+            self.assertEqual(child.returncode, 0)
+            self.close_demand(other)
+        self.probe(busy=False)
+        self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), initial)
+
+    async def test_v2_missing_replaced_or_invalid_demand_file_refuses(self):
+        async def reject(gate):
+            with self.assertRaises(ConversionError) as error:
+                async with gate(asyncio.Event()):
+                    self.fail("invalid demand file admitted conversion")
+            self.assertEqual(error.exception.code, "resource_unavailable")
+            self.probe(busy=False)
+
+        gate = self.slot(protocol="v2")
+        gate.check_configuration()
+        self.demand.rename(self.demand.with_suffix(".previous"))
+        await reject(gate)
+        with self.assertRaises(OSError):
+            self.slot(protocol="v2-demand").check_configuration()
+        self.demand.symlink_to(self.path)
+        await reject(self.slot(protocol="v2"))
+        self.demand.unlink()
+        self.demand.touch()
+        self.demand.chmod(0o666)
+        await reject(self.slot(protocol="v2"))
+        self.demand.chmod(0o660)
+        await reject(gate)
+
+    async def test_v2_contention_does_not_hold_demand_and_shutdown_cancels_wait(self):
+        gate = self.slot(protocol="v2")
+        scheduler = self.start_scheduler(gate)
+        import fcntl
+        with self.path.open("r+b") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            job = scheduler.submit(1, 1, SINGLE)
+            await until(lambda: job.status == "waiting_conversion")
+            self.probe(busy=False, path=self.demand)
+            self.hold_demand()
+        self.probe(busy=False)
+        await asyncio.wait_for(scheduler.close(), 2)
+        self.assertEqual((await job.wait()).code, "shutdown")
 
     def start_scheduler(self, admission, convert_file=fake_converter, *, seconds=5):
         data = {"set": (item("one"), item("two")), "emote": (item("one"),)}
@@ -358,7 +545,7 @@ class LinuxSlotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.errno, errno.EBADF)
         self.probe(busy=False)
 
-    async def _check_crash(self, mode, executable=""):
+    async def _check_crash(self, mode, executable="", protocol="v1"):
         if mode == "decoder":
             pipe = self.root / "static.rgba"
             Image.new("RGBA", (40, 30), (40, 80, 100, 95)).save(self.root / "source.png")
@@ -366,7 +553,7 @@ class LinuxSlotTests(unittest.IsolatedAsyncioTestCase):
             pipe = self.root / "raw"
         os.mkfifo(pipe)
         holder = subprocess.Popen([sys.executable, str(WORKER), "hold", str(self.path),
-                                   mode, str(self.root), executable], stdout=subprocess.DEVNULL)
+                                   mode, str(self.root), executable, protocol], stdout=subprocess.DEVNULL)
         pids = set()
 
         def children(pid):
@@ -486,8 +673,8 @@ class LinuxSlotTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(shutil.which("ffprobe"), "FFprobe required")
     async def test_sigkill_owner_real_ffprobe(self):
-        await self._check_crash("ffprobe", shutil.which("ffprobe"))
+        await self._check_crash("ffprobe", shutil.which("ffprobe"), protocol="v2")
 
     @unittest.skipUnless(shutil.which("ffprobe"), "FFprobe required")
     async def test_sigkill_owner_and_intermediate_real_nested_ffprobe(self):
-        await self._check_crash("nested", shutil.which("ffprobe"))
+        await self._check_crash("nested", shutil.which("ffprobe"), protocol="v2-demand")

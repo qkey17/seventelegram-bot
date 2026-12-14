@@ -7,14 +7,14 @@ from pathlib import Path
 import subprocess
 import sys
 
-async def hold(path, mode, folder, executable):
+async def hold(path, mode, folder, executable, protocol="v1"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from converter._process import Deadline
     from converter.core import Options, _render
     from jobs.resource_slot import FlockSlot, SlotSettings
     from jobs.scheduler import blocking
 
-    slot = FlockSlot(SlotSettings(), path=path, uid=os.getuid(), gid=os.getgid())
+    slot = FlockSlot(SlotSettings(protocol=protocol), path=path, uid=os.getuid(), gid=os.getgid())
     async with slot(asyncio.Event()):
         deadline = Deadline(25, None)
         if mode == "decoder":
@@ -53,5 +53,10 @@ if __name__ == "__main__":
         finally:
             os.close(fd)
     elif action == "hold":
-        mode, folder, executable = args
-        asyncio.run(hold(lock_path, mode, Path(folder), executable))
+        mode, folder, executable, *protocol = args
+        asyncio.run(hold(lock_path, mode, Path(folder), executable, *protocol))
+    elif action == "demand":
+        with lock_path.open("r+b") as stream:
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            print("ready", flush=True)
+            sys.stdin.buffer.read(1)

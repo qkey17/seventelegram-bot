@@ -54,7 +54,8 @@ def gql_item(alias, *, private=False, host="cdn.7tv.app"):
 
 def gql_response(rows, total, version="set-version"):
     return response({"data": {"emoteSets": {"emoteSet": {
-        "id": SET, "updatedAt": version, "emotes": {"items": rows, "totalCount": total}}}}})
+        "id": SET, "updatedAt": version, "name": "Sample Set",
+        "emotes": {"items": rows, "totalCount": total}}}}})
 
 
 class LinkTests(unittest.TestCase):
@@ -102,6 +103,7 @@ class SevenTVTests(unittest.IsolatedAsyncioTestCase):
         client = self.client(lambda req: gql_response([valid, bad, "invalid entry", gql_item("private", private=True)],
                                                        4))
         pages = [page async for page in client.pages(Target("set", SET))]
+        self.assertEqual(pages[0].name, "Sample Set")
         good, unknown, malformed, private = pages[0].items
         self.assertEqual(good.name, "alias")
         self.assertEqual([item.name for item in good.variants], ["4x.webp"])

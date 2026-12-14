@@ -26,7 +26,7 @@ GRAPHQL_INT_MAX = 2**31 - 1
 SET_QUERY = """
 query SetPage($id: Id!, $page: Int!, $size: Int!) {
   emoteSets { emoteSet(id: $id) {
-    id updatedAt
+    id updatedAt name
     emotes(page: $page, perPage: $size) {
       totalCount items { alias emote {
         id flags { animated private } deleted images { url mime width height frameCount size }
@@ -90,6 +90,7 @@ class Emote:
 class Page:
     total: int
     items: tuple[Emote, ...]
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -268,12 +269,13 @@ class SevenTV:
 
     async def pages(self, target: Target) -> AsyncIterator[Page]:
         if target.kind == "emote":
-            yield Page(1, await self.fetch(target))
+            items = await self.fetch(target)
+            yield Page(1, items, items[0].name if items[0].id is not None else None)
             return
         seen = empty = 0
         snapshot = previous = None
         for page in range(1, GRAPHQL_INT_MAX + 1):
-            total, version, rows = await self._set_page(target, page)
+            total, version, rows, name = await self._set_page(target, page)
             if snapshot is not None and snapshot != (total, version):
                 raise SevenTVError("set_changed")
             snapshot = total, version
@@ -293,7 +295,7 @@ class SevenTV:
             seen += len(rows)
             items = tuple(_parse_set_item(row, self.limits.max_download_bytes) for row in rows)
             del rows
-            yield Page(total, items)
+            yield Page(total, items, name)
             if seen == total:
                 return
         raise SevenTVError("invalid_pagination")
@@ -311,6 +313,7 @@ class SevenTV:
             if data["id"].lower() != target.id.lower():
                 raise SevenTVError("invalid_metadata")
             version = data["updatedAt"]
+            name = data.get("name")
             total, rows = data["emotes"]["totalCount"], data["emotes"]["items"]
         except (AttributeError, KeyError, TypeError) as exc:
             raise SevenTVError("invalid_metadata") from exc
@@ -318,7 +321,7 @@ class SevenTV:
                 or type(total) is not int or not 0 <= total <= GRAPHQL_INT_MAX
                 or not isinstance(rows, list) or len(rows) > PAGE_SIZE):
             raise SevenTVError("invalid_metadata")
-        return total, version, rows
+        return total, version, rows, _safe_label(name) if isinstance(name, str) and name.strip() else None
 
     async def download(self, emote: Emote, variant: Variant, destination: Path) -> int:
         if (emote.id is None or not ID.fullmatch(emote.id) or variant not in emote.variants

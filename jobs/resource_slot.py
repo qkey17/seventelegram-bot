@@ -16,6 +16,7 @@ from time import monotonic
 from converter._process import ConversionError, media_slot_fd
 
 LOCK_PATH = Path("/run/tcd-7tg/resource.lock")
+DEMAND_NAME = "tcd-demand.lock"
 LOCK_GROUP = "tcd-7tg"
 LOG = logging.getLogger(__name__)
 
@@ -25,10 +26,15 @@ class SlotSettings:
     mode: str = "flock"
     warning_seconds: float = 60
     cooldown_seconds: float = 1
+    protocol: str = "v1"
 
     def __post_init__(self):
         if self.mode not in {"required", "flock", "local"}:
             raise ValueError("Invalid TG7_RESOURCE_MODE; expected required or local")
+        if self.protocol not in {"v1", "v2-demand", "v2"}:
+            raise ValueError("Invalid TG7_RESOURCE_PROTOCOL")
+        if self.mode == "local" and self.protocol != "v1":
+            raise ValueError("Priority admission requires the shared slot")
         if not 0 < self.warning_seconds <= 3600 or not 0 <= self.cooldown_seconds <= 60:
             raise ValueError("Invalid shared resource timing")
 
@@ -63,25 +69,33 @@ class FlockSlot:
         self._gid = gid
         self._held = False
         self._next_acquire = 0.0
+        self._pinned = {}
+        self._demand = self._path.with_name(DEMAND_NAME) if settings.protocol != "v1" else None
 
     def check_configuration(self) -> None:
-        with self._open():
+        with self._open(self._path):
             pass
+        if self._demand is not None:
+            with self._open(self._demand):
+                pass
 
-    def _verify(self, directory, fd, gid):
+    def _verify(self, path, directory, fd, gid):
         folder = os.fstat(directory)
-        named_folder = self._path.parent.lstat()
+        named_folder = path.parent.lstat()
         for metadata in (folder, named_folder):
             _check(metadata, kind=stat.S_IFDIR, mode=0o750, uid=self._uid, gid=gid)
         opened = os.fstat(fd)
-        named = os.stat(self._path.name, dir_fd=directory, follow_symlinks=False)
+        named = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
         for metadata in (opened, named):
             _check(metadata, kind=stat.S_IFREG, mode=0o660, uid=self._uid, gid=gid)
         if _identity(folder) != _identity(named_folder) or _identity(opened) != _identity(named):
             raise SlotFileError("path_replaced")
+        identity = (_identity(folder), _identity(opened))
+        if self._pinned.setdefault(path, identity) != identity:
+            raise SlotFileError("inode_changed")
 
     @contextmanager
-    def _open(self):
+    def _open(self, path):
         import grp
 
         gid = self._gid
@@ -91,16 +105,16 @@ class FlockSlot:
             except KeyError as exc:
                 raise SlotFileError("missing_group") from exc
         flags = os.O_CLOEXEC | os.O_NOFOLLOW
-        directory = os.open(self._path.parent, os.O_RDONLY | os.O_DIRECTORY | flags)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | flags)
         try:
             _check(os.fstat(directory), kind=stat.S_IFDIR, mode=0o750, uid=self._uid, gid=gid)
-            before = os.stat(self._path.name, dir_fd=directory, follow_symlinks=False)
+            before = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
             _check(before, kind=stat.S_IFREG, mode=0o660, uid=self._uid, gid=gid)
-            fd = os.open(self._path.name, os.O_RDWR | os.O_NONBLOCK | flags, dir_fd=directory)
+            fd = os.open(path.name, os.O_RDWR | os.O_NONBLOCK | flags, dir_fd=directory)
             try:
-                self._verify(directory, fd, gid)
                 if _identity(before) != _identity(os.fstat(fd)):
                     raise SlotFileError("path_replaced")
+                self._verify(path, directory, fd, gid)
                 yield directory, fd, gid
             finally:
                 os.close(fd)
@@ -166,7 +180,8 @@ class FlockSlot:
         finally:
             if claimed is not None:
                 ended = monotonic()
-                self._next_acquire = ended + self.settings.cooldown_seconds
+                cooldown = 0 if self.settings.protocol == "v2" else self.settings.cooldown_seconds
+                self._next_acquire = ended + cooldown
                 self._held = False
                 LOG.info("resource_slot released reason=%s hold_seconds=%.3f code=%s stage=%s",
                          "cancelled" if stopped.is_set() else state, ended - claimed,
@@ -174,17 +189,35 @@ class FlockSlot:
             elif state == "cancelled":
                 LOG.info("resource_slot cancelled wait_seconds=%.3f", monotonic() - started)
 
-    def _try_acquire(self, lease):
+    @staticmethod
+    def _exclusive(fd):
         import fcntl
 
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            if exc.errno != errno.EWOULDBLOCK:
+                raise
+            return False
+        return True
+
+    def _demand_clear(self):
+        if self._demand is None:
+            return True
+        with self._open(self._demand) as (directory, fd, gid):
+            clear = self._exclusive(fd)
+            self._verify(self._demand, directory, fd, gid)
+            return clear
+
+    def _try_acquire(self, lease):
+        if not self._demand_clear():
+            return None
         with ExitStack() as candidate:
-            directory, fd, gid = candidate.enter_context(self._open())
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                if exc.errno != errno.EWOULDBLOCK:
-                    raise
+            directory, fd, gid = candidate.enter_context(self._open(self._path))
+            if not self._exclusive(fd):
                 return None
-            self._verify(directory, fd, gid)
+            self._verify(self._path, directory, fd, gid)
+            if not self._demand_clear():
+                return None
             lease.enter_context(candidate.pop_all())
             return fd

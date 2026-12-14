@@ -38,13 +38,14 @@ class Client:
         self.failure = {}
         self.before_fetch = None
         self.before_download = None
+        self.set_name = None
 
     async def pages(self, target):
         if self.before_fetch:
             await self.before_fetch(target)
         items = self.data[target.kind]
         for start in range(0, len(items), 64):
-            yield Page(len(items), items[start:start + 64])
+            yield Page(len(items), items[start:start + 64], self.set_name)
         if not items:
             yield Page(0, ())
 
@@ -610,8 +611,64 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 origin = SimpleNamespace(reply_document=AsyncMock(), reply_text=AsyncMock())
                 await TelegramJob(origin).send(DeliveryFile(directory / name, name, 7), None, fmt == "webm")
                 self.assertEqual(origin.reply_document.call_args.args[0].filename, name)
-                expected = "Анимация сокращена до первых трёх секунд." if fmt == "webm" else None
+                expected = "✂️ Первые 3 секунды анимации" if fmt == "webm" else None
                 self.assertEqual(origin.reply_document.call_args.kwargs["caption"], expected)
+
+    async def test_streaming_named_archives_update_one_card_and_number_first_after_delivery(self):
+        for count in (1, 200, 201):
+            service, client = self.make({"set": (item("archive"),) * count})
+            client.set_name = "Набор <7TV>"
+            card = SimpleNamespace(edit_text=AsyncMock())
+            first = SimpleNamespace(edit_caption=AsyncMock())
+            calls = []
+
+            async def upload(file, *, caption, **kwargs):
+                calls.append((file.filename, caption))
+                return first if len(calls) == 1 else SimpleNamespace(edit_caption=AsyncMock())
+
+            message = SimpleNamespace(reply_text=AsyncMock(return_value=card), reply_document=upload)
+            presenter = TelegramJob(message)
+            job = service.submit(1, 1, SET, notify=presenter.notify, send=presenter.send, finish=presenter.finish)
+            result = await job.wait()
+            message.reply_text.assert_awaited_once()
+            self.assertIn("✅ Набор готов", card.edit_text.call_args.args[0])
+            self.assertIn("Набор &lt;7TV&gt;", card.edit_text.call_args.args[0])
+            self.assertIsNone(card.edit_text.call_args.kwargs["reply_markup"])
+            self.assertEqual(result.sent_items, count)
+            self.assertFalse(job.directory.exists())
+            if count <= 200:
+                self.assertEqual(calls, [("Набор_7TV.zip", None)])
+                first.edit_caption.assert_not_called()
+                self.assertNotIn("Части", presenter.last_text)
+            else:
+                self.assertEqual(calls, [("Набор_7TV-part-001.zip", None), ("Набор_7TV-part-002.zip", "📦 Часть 2")])
+                first.edit_caption.assert_awaited_once_with(caption="📦 Часть 1")
+                self.assertIn("2 / 2", presenter.last_text)
+            await service.close()
+
+    async def test_cancel_during_final_upload_does_not_repeat_or_interrupt_confirmation(self):
+        service, _ = self.make({"set": (item("archive"),)})
+        started, complete = asyncio.Event(), asyncio.Event()
+        message = SimpleNamespace(reply_text=AsyncMock())
+
+        async def upload(document, **kwargs):
+            started.set()
+            await complete.wait()
+            return SimpleNamespace(edit_caption=AsyncMock())
+
+        message.reply_document = upload
+        presenter = TelegramJob(message)
+        job = service.submit(1, 1, SET, notify=presenter.notify, send=presenter.send, finish=presenter.finish)
+        await asyncio.wait_for(started.wait(), 5)
+        self.assertTrue(service.cancel(job.id, 1, 1))
+        self.assertFalse(service.cancel(job.id, 1, 1))
+        complete.set()
+        result = await job.wait()
+        self.assertEqual((result.status, result.sent_parts), ("cancelled", 1))
+        message.reply_text.assert_awaited_once()
+        self.assertEqual(message.reply_text.return_value.edit_text.call_args.kwargs["reply_markup"], None)
+        self.assertIn("Задание отменено", presenter.last_text)
+        self.assertFalse(job.directory.exists())
 
     def test_config_can_select_png_and_tighten_deadlines(self):
         with patch.dict("os.environ", {"7TG_CONVERSION_STATIC_FORMAT": "png",

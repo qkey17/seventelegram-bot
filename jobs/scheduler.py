@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from converter.core import ConversionError, Options, convert
 from jobs.results import (FAILURE_SAMPLE_LIMIT, Batch, DeliveryFile, DeliveryLimit, MAX_ARCHIVE_BYTES, PART_ITEMS,
-                          failure_line)
+                          archive_name, failure_line)
 from jobs.spool import Spool
 from seven_tv.api import Emote, SevenTVError, Target
 
@@ -100,6 +100,7 @@ class JobResult:
     video_max_bytes: int = 0
     total: int | None = None
     failures: tuple[str, ...] = ()
+    name: str | None = None
 
     @property
     def items(self) -> tuple[ItemResult, ...]:
@@ -124,12 +125,15 @@ class Job:
     status: str = "metadata"
     status_since: float = 0.0
     total: int | None = None
+    name: str | None = None
     processed: int = 0
     counts: Counter[str] = field(default_factory=Counter)
     failures: list[str] = field(default_factory=list)
     item: ItemResult | None = None
     sent_parts: int = 0
     sent_items: int = 0
+    planned_parts: int = 0
+    planned_items: int = 0
     video_max_bytes: int = 0
     delivery_error: str | None = None
     delivery_state: str | None = None
@@ -144,6 +148,12 @@ class Job:
 
     async def wait(self) -> JobResult:
         return await asyncio.shield(self.result)
+
+    def can_cancel(self) -> bool:
+        return not self.stopped.is_set() and (
+            not self.processing_done.is_set() or
+            (self.delivery_task is not None and not self.delivery_task.done())
+        )
 
 
 def _spool_usage(root: Path) -> int:
@@ -281,7 +291,7 @@ class Scheduler:
     def cancel(self, job_id: str, owner: int, chat: int) -> bool:
         job = self._jobs.get(job_id)
         if (job is None or job.owner != owner or job.chat != chat
-                or job.processing_done.is_set() or job.stopped.is_set()):
+                or not job.can_cancel()):
             return False
         if self.traffic is not None:
             self.traffic.cancelled(owner, asyncio.get_running_loop().time() - job.created)
@@ -298,7 +308,7 @@ class Scheduler:
         job.timer = loop.call_at(job.deadline, self._stop, job, "idle_timeout")
 
     def _stop(self, job: Job, reason: str) -> None:
-        if job.processing_done.is_set() or job.stopped.is_set():
+        if job.stopped.is_set() or (job.processing_done.is_set() and reason != "cancelled"):
             return
         job.reason = reason
         if reason == "idle_timeout":
@@ -341,21 +351,24 @@ class Scheduler:
         loop = asyncio.get_running_loop()
         last_notice = float("-inf")
         showed_wait = False
+        showed_stop = False
         while True:
             job.changed.clear()
             now = loop.time()
             wait_since = job.status_since + RESOURCE_WAIT_NOTICE_SECONDS
-            waiting = job.status == "waiting_conversion" and wait_since <= now and not job.stopped.is_set()
-            if now >= last_notice + 4 or waiting != showed_wait:
+            resource_wait = job.status in {"waiting_conversion", "waiting_disk"} and not job.stopped.is_set()
+            waiting = resource_wait and wait_since <= now
+            stopped = job.stopped.is_set()
+            if now >= last_notice + 4 or waiting != showed_wait or stopped != showed_stop:
                 try:
                     async with asyncio.timeout(4):
                         await notify(job)
                 except Exception as exc:
                     LOG.info("Job progress unavailable (%s)", type(exc).__name__)
-                last_notice, showed_wait = now, waiting
+                last_notice, showed_wait, showed_stop = now, waiting, stopped
                 if job.changed.is_set():
                     continue
-                delay_until = wait_since if job.status == "waiting_conversion" and not waiting and wait_since > now else None
+                delay_until = wait_since if resource_wait and not waiting else None
             else:
                 delay_until = last_notice + 4
             try:
@@ -409,7 +422,7 @@ class Scheduler:
             self._set_status(job, "complete")
             if self._closing is None and send is not None:
                 if batch.files and not job.delivery_error:
-                    await self._flush(job, batch, send)
+                    await self._flush(job, batch, send, final=True)
                 if job.delivery_task is not None:
                     await asyncio.shield(job.delivery_task)
         finally:
@@ -454,6 +467,8 @@ class Scheduler:
                 if page is None:
                     return
                 job.total = page.total
+                if job.name is None:
+                    job.name = page.name
                 if job.total == 0:
                     return
                 if not job.reserved:
@@ -499,9 +514,9 @@ class Scheduler:
                 self._stop(job, "archive_limit")
                 return
         if batch.full():
-            await self._flush(job, batch, send)
+            await self._flush(job, batch, send, final=job.processed == job.total)
 
-    async def _flush(self, job: Job, batch: Batch, send: Send) -> None:
+    async def _flush(self, job: Job, batch: Batch, send: Send, *, final=False) -> None:
         if not batch.files:
             return
         if job.delivery_task is not None and not job.delivery_task.done():
@@ -515,10 +530,14 @@ class Scheduler:
             self._progress(job)
         if job.delivery_error or self._closing is not None:
             return
-        job.delivery_task = asyncio.create_task(self._upload(job, send, None, batch.take(), False))
+        part = batch.take()
+        job.planned_parts += 1
+        job.planned_items += len(part.files)
+        name = archive_name(job.name, job.target.id, None if final and part.index == 1 else part.index)
+        job.delivery_task = asyncio.create_task(self._upload(job, send, None, part, False, archive_filename=name))
 
     async def _upload(self, job: Job, send: Send, file: DeliveryFile | None,
-                      part: Batch | None, truncated: bool) -> None:
+                      part: Batch | None, truncated: bool, *, archive_filename=None) -> None:
         acquired = False
         archive = None
         sources = part.files if part is not None else (file,)
@@ -534,7 +553,7 @@ class Scheduler:
             async with asyncio.timeout(self.limits.result_seconds):
                 if part is not None:
                     stop = Event()
-                    archive = await blocking(part.write, job.directory, stop, stop=stop)
+                    archive = await blocking(part.write, job.directory, stop, filename=archive_filename, stop=stop)
                 await send(archive or file, part.index if part is not None else None, truncated)
         except DeliveryLimit:
             error = "archive_limit"
@@ -590,7 +609,7 @@ class Scheduler:
         counts["unprocessed"] = max(0, (job.total or 0) - job.processed)
         return JobResult(job.id, job.target, status, counts, job.reason or job.delivery_error,
                          delivery, job.item, job.sent_parts, job.sent_items, job.video_max_bytes, job.total,
-                         tuple(job.failures))
+                         tuple(job.failures), job.name)
 
     async def _worker(self) -> None:
         while True:

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +25,10 @@ from converter.core import ConversionError, Options, VIDEO_BUDGET, VIDEO_EMOJI_M
 
 SOURCES = Path(__file__).resolve().parents[1] / "experiments" / "artifacts" / "sources"
 HAS_VIDEO_TOOLS = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+RESCUE_SOURCES = tuple(SOURCES.parent / "budget-incident" / f"{n}-4x.webp" for n in (97, 283))
+if os.environ.get("TG7_REQUIRE_RESCUE_FIXTURES") == "1":
+    if not HAS_VIDEO_TOOLS or not all(path.is_file() for path in RESCUE_SOURCES):
+        raise RuntimeError("VP9 rescue regression requires both pinned media fixtures and FFmpeg/FFprobe")
 
 
 class Files(unittest.TestCase):
@@ -254,12 +259,11 @@ class TimelineTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_VIDEO_TOOLS, "FFmpeg and ffprobe are needed for these local integration tests")
 class VideoTests(Files):
-    @unittest.skipUnless(all((SOURCES.parent / "budget-incident" / f"{n}-4x.webp").is_file()
-                             for n in (97, 283)), "Incident public fixtures not present")
+    @unittest.skipUnless(all(path.is_file() for path in RESCUE_SOURCES), "Incident public fixtures not present")
     def test_bounded_rescue_fits_hard_animations_without_relaxing_alpha(self):
-        for position in (97, 283):
-            with self.subTest(position=position):
-                result = convert(SOURCES.parent / "budget-incident" / f"{position}-4x.webp", self.output)
+        for source in RESCUE_SOURCES:
+            with self.subTest(source=source.name):
+                result = convert(source, self.output)
                 self.assertLessEqual(result.bytes, VIDEO_BUDGET)
                 self.assertLessEqual(len(result.attempts), 5)
                 self.assertTrue(result.has_alpha)

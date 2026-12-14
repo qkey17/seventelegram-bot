@@ -41,6 +41,15 @@ class DeliveryFile:
     size: int
 
 
+def archive_name(name: str | None, set_id: str, part: int | None) -> str:
+    stem = re.sub(r"[^\w-]+", "_", (name or "")[:80]).strip("_-")[:48]
+    if not stem:
+        stem = f"7TV-{set_id}"
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]", stem, flags=re.IGNORECASE):
+        stem = f"7TV-{stem}"
+    return f"{stem}-part-{part:03}.zip" if part is not None else f"{stem}.zip"
+
+
 def entry_size(name: str, size: int) -> int:
     return size + 76 + 2 * len(name.encode("ascii"))
 
@@ -105,7 +114,7 @@ class Batch:
         self.skipped = self._entries_bytes = 0
         return part
 
-    def write(self, directory: Path, cancelled: Event) -> DeliveryFile:
+    def write(self, directory: Path, cancelled: Event, *, filename: str | None = None) -> DeliveryFile:
         path = directory / "delivery.zip"
         info = self.info
         expected = 22 + entry_size(MANIFEST, len(info)) + sum(entry_size(f.name, f.size) for f in self.files)
@@ -129,4 +138,4 @@ class Batch:
         except BaseException:
             path.unlink(missing_ok=True)
             raise
-        return DeliveryFile(path, f"{self.set_id}-part-{self.index:03}.zip", expected)
+        return DeliveryFile(path, filename or f"{self.set_id}-part-{self.index:03}.zip", expected)

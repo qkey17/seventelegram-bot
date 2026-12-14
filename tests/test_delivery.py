@@ -12,6 +12,7 @@ from zipfile import ZIP_STORED, ZipFile
 
 import httpx
 from telegram import InputFile
+from telegram.constants import ParseMode
 from telegram.request import HTTPXRequest, RequestData
 from telegram.request._requestparameter import RequestParameter
 
@@ -47,20 +48,20 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         scheduler = Scheduler(None, Path("."))
         scheduler._set_status(job, "waiting_conversion")
         with patch("jobs.scheduler.RESOURCE_WAIT_NOTICE_SECONDS", 0.05), \
-                patch("bot.handlers.RESOURCE_WAIT_NOTICE_SECONDS", 0.05):
+                patch("bot.cards.RESOURCE_WAIT_NOTICE_SECONDS", 0.05):
             watcher = asyncio.create_task(scheduler._watch(job, presentation.notify))
             try:
                 editor = origin.reply_text.return_value.edit_text
                 async with asyncio.timeout(1):
                     while editor.await_count == 0:
                         await asyncio.sleep(0.002)
-                    self.assertIn("Обрабатываю набор.", origin.reply_text.call_args.args[0])
-                    self.assertIn("Ожидаю свободные ресурсы.", editor.call_args.args[0])
-                    self.assertIn("Обработано: 1 из 2.", editor.call_args.args[0])
+                    self.assertIn("Конвертация набора", origin.reply_text.call_args.args[0])
+                    self.assertIn("Ожидаю ресурсы", editor.call_args.args[0])
+                    self.assertIn("Обработано: 1 / 2", editor.call_args.args[0])
                     scheduler._set_status(job, "converting")
                     while editor.await_count < 2:
                         await asyncio.sleep(0.002)
-                    self.assertIn("Конвертирую эмоут.", editor.call_args.args[0])
+                    self.assertIn("Конвертация набора", editor.call_args.args[0])
             finally:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
@@ -134,12 +135,12 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await job.finish(empty)
         message.reply_document.assert_not_called()
         self.assertIn("Не обработано: 1", job.last_text)
-        self.assertIn("Отправлено частей: 0.", job.last_text)
+        self.assertNotIn("Части", job.last_text)
 
     async def test_intro(self):
         update = SimpleNamespace(effective_message=SimpleNamespace(reply_text=AsyncMock()))
         await about_command(update, None)
-        update.effective_message.reply_text.assert_awaited_once_with(INTRO)
+        update.effective_message.reply_text.assert_awaited_once_with(INTRO, parse_mode=ParseMode.HTML)
 
     async def test_receipt_capture_and_mocked_download_hash(self):
         path = self.directory / "receipts" / "test.jsonl"

@@ -41,6 +41,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends ffmpeg
           ffmpeg -hide_banner -encoders 2>/dev/null | grep -w libvpx-vp9
+          ffprobe -version >/dev/null
           python3 -m venv .venv
           .venv/bin/python -m pip install --no-deps --only-binary=:all: --require-hashes -r deploy/runtime-lock.txt
           .venv/bin/python -m pip install --no-deps --only-binary=:all: -r experiments/requirements-lock.txt
@@ -57,7 +58,15 @@ jobs:
             '5cd5b1d299492e5fac97d8d728561be9bcd708b7aa6d133f3a6dbdfc6f6e4bc1  shto-4x.avif' \
             '7dd61d2f14c70e168989d5c0521b54c06d315542d52c848f02fbc7559345eaf8  shto-4x.webp' | sha256sum -c -
           cd ../../..
-          .venv/bin/python -m unittest discover -s tests -v
+          mkdir -p experiments/artifacts/budget-incident
+          cd experiments/artifacts/budget-incident
+          curl --fail --silent --show-error --proto '=https' --max-time 40 --max-filesize 2000000 -o 97-4x.webp 'https://cdn.7tv.app/emote/01FA5X897G0007FCCDBQ9R010G/4x.webp'
+          curl --fail --silent --show-error --proto '=https' --max-time 40 --max-filesize 2000000 -o 283-4x.webp 'https://cdn.7tv.app/emote/01FEP16C600008B6AHWPR5YE6Y/4x.webp'
+          printf '%s\n' \
+            'f9593f86db3ff4624ddfc65be33ea0e76b816bd767271ebdfb332cbcb97a0925  97-4x.webp' \
+            '41162aae1fb5a29a525ed0f56a7bf27d4d314d5d3fa0b1aa290a9115e7a3a1db  283-4x.webp' | sha256sum -c -
+          cd ../../..
+          TG7_REQUIRE_RESCUE_FIXTURES=1 .venv/bin/python -m unittest discover -s tests -v
       - name: Build production-only archive
         id: bundle
         env:

@@ -42,6 +42,7 @@ class TelegramJob:
         self.last_text = None
         self.last_markup = None
         self.first_archive = None
+        self.caption_update = None
         self.receipts = receipts
 
     async def _status(self, text, markup=None) -> None:
@@ -71,6 +72,9 @@ class TelegramJob:
                                                       pool_timeout=5)
         if part == 1:
             self.first_archive = reply
+        elif part == 2 and self.first_archive is not None:
+            self.caption_update = asyncio.create_task(self._number_first_archive(self.first_archive))
+            self.first_archive = None
         if self.receipts:
             try:
                 await blocking(_receipt, self.receipts, {"name": file.name, "size": file.size,
@@ -78,17 +82,21 @@ class TelegramJob:
             except (AttributeError, OSError):
                 LOG.warning("Telegram acceptance receipt was not recorded")
 
+    @staticmethod
+    async def _number_first_archive(message) -> None:
+        try:
+            async with asyncio.timeout(1):
+                await message.edit_caption(caption="📦 Часть 1")
+        except (TelegramError, TimeoutError):
+            pass
+
     async def finish(self, result: JobResult) -> None:
         try:
             await self._status(final_card(result))
         except (TelegramError, TimeoutError):
             pass
-        if result.sent_parts > 1 and self.first_archive is not None:
-            try:
-                async with asyncio.timeout(1):
-                    await self.first_archive.edit_caption(caption="📦 Часть 1")
-            except (TelegramError, TimeoutError):
-                pass
+        if self.caption_update is not None:
+            await self.caption_update
         LOG.info("telegram_delivery kind=%s status=%s outcome=%s documents=%d video_max_bytes=%d",
                  result.target.kind, result.status, result.delivery, result.sent_parts, result.video_max_bytes)
 

@@ -639,11 +639,11 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             if count <= 200:
                 self.assertEqual(calls, [("Набор_7TV.zip", None)])
                 first.edit_caption.assert_not_called()
-                self.assertNotIn("Части", presenter.last_text)
+                self.assertNotIn("Отправлено:", presenter.last_text)
             else:
                 self.assertEqual(calls, [("Набор_7TV-part-001.zip", None), ("Набор_7TV-part-002.zip", "📦 Часть 2")])
                 first.edit_caption.assert_awaited_once_with(caption="📦 Часть 1")
-                self.assertIn("2 / 2", presenter.last_text)
+                self.assertIn("Отправлено: 2 части", presenter.last_text)
             await service.close()
 
     async def test_cancel_during_final_upload_does_not_repeat_or_interrupt_confirmation(self):

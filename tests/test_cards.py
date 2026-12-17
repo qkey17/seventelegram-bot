@@ -29,23 +29,26 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
         job = self.job()
         job.total, job.processed, job.counts["success"] = 582, 247, 247
         job.planned_parts, job.planned_items, job.sent_parts = 1, 200, 1
-        self.assertIn("Части: 1 / ≈3", progress_card(job, 9))
+        self.assertIn("Отправлено: 1 из ≈3 частей", progress_card(job, 9))
         job.planned_parts, job.planned_items, job.sent_parts = 2, 247, 2
-        self.assertIn("Части: 2 / ≈5", progress_card(job, 9))
+        self.assertIn("Отправлено: 2 из ≈5 частей", progress_card(job, 9))
         job.total = 247
-        self.assertIn("Части: 2 / ≈2", progress_card(job, 9))
+        self.assertIn("Отправлено: 2 из ≈2 частей", progress_card(job, 9))
+        job.total, job.processed, job.counts["success"] = 4200, 0, 0
+        job.planned_parts = job.planned_items = job.sent_parts = 0
+        self.assertIn("Отправлено: 0 из ≈21 части", progress_card(job, 9))
 
     async def test_single_partial_cancelled_and_failed(self):
         single = JobResult("card", SINGLE, "finished", Counter(success=1), sent_items=1, sent_parts=1,
                            item=ItemResult("SHTO", "success"))
         self.assertIn("✅ Эмоут готов", final_card(single))
         self.assertIn("SHTO", final_card(single))
-        self.assertNotIn("Части", final_card(single))
+        self.assertNotIn("Отправлено:", final_card(single))
         partial = JobResult("card", SET, "finished", Counter(success=580, failed=2), delivery="sent",
                             sent_items=580, sent_parts=3, total=582, failures=("внутренняя запись",))
         self.assertIn("Готово: 580 / 582", final_card(partial))
         self.assertIn("Ошибок: 2", final_card(partial))
-        self.assertIn("Части: 3 / 3", final_card(partial))
+        self.assertIn("Отправлено: 3 части", final_card(partial))
         self.assertNotIn("внутренняя запись", final_card(partial))
         cancelled = JobResult("card", SET, "cancelled", Counter(success=22, unprocessed=10),
                               code="cancelled", sent_items=22, sent_parts=1, total=32)

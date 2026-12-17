@@ -161,6 +161,17 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await verify(path, ""))
         client.get_file.assert_awaited_once_with("offline-file")
 
+    async def test_first_caption_updates_after_second_confirmation_before_finish(self):
+        first = SimpleNamespace(edit_caption=AsyncMock())
+        origin = SimpleNamespace(reply_document=AsyncMock(side_effect=[first, object()]))
+        presenter = TelegramJob(origin)
+        file = fixture(self.directory, 1)
+        await presenter.send(file, 1, False)
+        first.edit_caption.assert_not_called()
+        await presenter.send(file, 2, False)
+        await asyncio.wait_for(presenter.caption_update, 2)
+        first.edit_caption.assert_awaited_once_with(caption="📦 Часть 1")
+
     async def test_ptb_httpx_stream_large_file_without_reading_whole_body(self):
         class Transport(httpx.AsyncBaseTransport):
             count = 0

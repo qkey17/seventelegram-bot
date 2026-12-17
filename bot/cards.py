@@ -52,6 +52,15 @@ def _parts_estimate(job):
     return max(job.sent_parts, job.planned_parts + ceil(max(0, unpackaged) / capacity))
 
 
+def _parts_word(count, *, estimated=False):
+    if count % 100 not in range(11, 15):
+        if count % 10 == 1:
+            return "части" if estimated else "часть"
+        if not estimated and count % 10 in (2, 3, 4):
+            return "части"
+    return "частей"
+
+
 def progress_card(job, now):
     is_set = job.target.kind == "set"
     working = "Конвертация набора" if is_set else "Конвертация эмоута"
@@ -75,7 +84,7 @@ def progress_card(job, now):
             rows.append(f"❗ Ошибок: {job.counts['failed']}")
         estimate = _parts_estimate(job)
         if estimate > 1:
-            rows.append(f"📤 Части: {job.sent_parts} / ≈{estimate}")
+            rows.append(f"📤 Отправлено: {job.sent_parts} из ≈{estimate} {_parts_word(estimate, estimated=True)}")
     return "\n".join(rows)
 
 
@@ -100,8 +109,7 @@ def final_card(result):
             rows.append(f"{label}: {counts[key]}")
     if is_set and result.sent_parts > 1:
         parts = result.sent_parts
-        rows.append(f"📤 Части: {parts} / {parts}" if sent == ready and result.delivery == "sent"
-                    else f"📤 Отправлено частей: {parts}")
+        rows.append(f"📤 Отправлено: {parts} {_parts_word(parts)}")
     if sent < ready:
         rows.append(f"📎 Доставлено файлов: {sent} / {ready}")
     if result.code in JOB_ERRORS:

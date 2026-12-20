@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 MODULE = Path(__file__).resolve().parents[1] / "deploy/admin/release_manager.py"
 SPEC = importlib.util.spec_from_file_location("release_manager", MODULE)
@@ -20,11 +22,12 @@ OLD, NEW = "a" * 40, "b" * 40
 LOCK = b"pillow==1 --hash=sha256:" + b"1" * 64 + b"\n"
 
 
-def bundle(*extra, main=b'print("READY")', wheel_lock=LOCK):
+def bundle(*extra, main=b'print("READY")', wheel_lock=LOCK, media=None):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w:gz") as output:
         files = {"REVISION": (NEW + "\n").encode(), "main.py": main, "config.py": b"",
                  "deploy/runtime-lock.txt": wheel_lock, "experiments/recover_spool.py": b""}
+        files.update(media or {})
         for name, content in files.items():
             item = tarfile.TarInfo(name)
             item.size = len(content)
@@ -38,7 +41,55 @@ def hash_of(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def compact_media():
+    binaries = {f".media/bin/{name}": f"{name} fixture".encode() for name in ("ffmpeg", "ffprobe")}
+    return {**binaries, ".media/manifest.json": json.dumps({
+        "architecture": "x86_64", "profile": 0, "libvpx9": "1.14.0-1ubuntu2.3",
+        "libc6": "2.39-0ubuntu8.13",
+        "tools": {Path(name).name: {"size": len(data), "sha256": hash_of(data)}
+                  for name, data in binaries.items()},
+    }).encode()}
+
+
 class SnapshotTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "qualified pair is Linux-only")
+    def test_compact_settings_require_both_tools_and_keep_profile_zero(self):
+        from config import conversion_settings
+
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            root = Path(temporary)
+            files = compact_media()
+            pin = root / ".media/manifest.json"
+            pin.parent.mkdir()
+            pin.write_bytes(files[".media/manifest.json"])
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                conversion_settings(root)
+            for name in release.MEDIA_BINARIES:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(files[name])
+            settings = conversion_settings(root)
+            self.assertEqual(settings.color_sampling, "420")
+            self.assertEqual(settings.ffprobe, str(root / ".media/bin/ffprobe"))
+            with patch.dict(os.environ, {"TG7_CONVERSION_COLOR_SAMPLING": "adaptive"}):
+                with self.assertRaisesRegex(ValueError, "Profile 0"):
+                    conversion_settings(root)
+            pin.unlink()
+            self.assertEqual(conversion_settings(root).color_sampling, "adaptive")
+
+    def test_compact_pair_requires_both_hash_matched_tools_and_the_pin(self):
+        data = compact_media()
+        valid = bundle(media=data)
+        self.assertEqual(release.validate(valid, NEW, hash_of(valid))[".media/bin/ffprobe"],
+                         data[".media/bin/ffprobe"])
+        for changed in ({k: v for k, v in data.items() if k != ".media/manifest.json"},
+                        {k: v for k, v in data.items() if k != ".media/bin/ffprobe"},
+                        {**data, ".media/bin/ffmpeg": b"unreviewed tool"},
+                        {**data, ".media/bin/other": b"unexpected executable"}):
+            payload = bundle(media=changed)
+            with self.assertRaises(release.Refused):
+                release.validate(payload, NEW, hash_of(payload))
+
     def test_refuses_traversal_privileged_config_link_and_duplicate(self):
         for name in ("/etc/sudoers", "../privileged", "jobs/../../x", "jobs//traffic.py", "jobs/a\\b.py",
                      "deploy/7tg.service", "deploy/admin/run.py", ".venv/bin/python", "main.py"):
@@ -121,6 +172,37 @@ class RollbackTests(unittest.TestCase):
         self.assertFalse((self.app / "releases" / NEW).exists())
         self.assertFalse(self.manager.transaction.exists())
         self.assertEqual(self.events, ["stop", "reset-failed", "start", "stop", "reset-failed", "start"])
+
+    def test_bad_compact_dependencies_do_not_stop_running_release(self):
+        self.enqueue(bundle(media=compact_media()))
+        with patch.object(release, "verify_compact_runtime",
+                          side_effect=release.Refused("compact media dependency version mismatch")):
+            with self.assertRaisesRegex(release.Refused, "dependency version mismatch"):
+                self.manager.update(self.fake_service, lambda _: self.fail("unexpected install"),
+                                    lambda _: None)
+        self.assertEqual(self.manager.selected(), OLD)
+        self.assertEqual(self.events, [])
+        self.assertFalse((self.app / "releases" / NEW).exists())
+
+    def test_compact_tools_are_executable_and_rollback_keeps_old_pair(self):
+        old_media = self.old / ".media/bin"
+        old_media.mkdir(parents=True)
+        (old_media / "ffmpeg").write_bytes(b"old fixture")
+        self.enqueue(bundle(main=b"raise SystemExit(8)", media=compact_media()))
+
+        def inspect_tools(path, pin):
+            self.assertEqual(self.manager.selected(), OLD)
+            self.assertEqual(self.events, [])
+            self.assertEqual(pin["profile"], 0)
+            self.assertTrue(os.access(path / ".media/bin/ffmpeg", os.X_OK))
+            self.assertTrue(os.access(path / ".media/bin/ffprobe", os.X_OK))
+
+        with patch.object(release, "verify_compact_runtime", side_effect=inspect_tools):
+            with self.assertRaisesRegex(release.Refused, "restored"):
+                self.manager.update(self.fake_service, lambda _: None, lambda _: None)
+        self.assertEqual(self.manager.selected(), OLD)
+        self.assertEqual((old_media / "ffmpeg").read_bytes(), b"old fixture")
+        self.assertFalse((self.app / "releases" / NEW).exists())
 
     def test_preparation_does_not_stop_service_and_current_switches_only_after_install(self):
         self.enqueue(bundle())

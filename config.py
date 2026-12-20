@@ -33,12 +33,20 @@ def _from_env(model, prefix: str):
 
 def conversion_settings(release: Path) -> Options:
     settings = _from_env(Options, "CONVERSION_")
-    tools = release / ".media" / "bin"
+    media = release / ".media"
+    tools = media / "bin"
     ffmpeg, ffprobe = tools / "ffmpeg", tools / "ffprobe"
-    if (os.name == "posix" and ffmpeg.is_file() and ffprobe.is_file()
-            and settings.ffmpeg == "ffmpeg" and settings.ffprobe == "ffprobe"):
+    if os.name == "posix" and settings.ffmpeg == "ffmpeg" and settings.ffprobe == "ffprobe":
+        compact = (media / "manifest.json").is_file()
+        if compact and not (ffmpeg.is_file() and ffprobe.is_file()):
+            raise ValueError("Qualified compact media pair is incomplete")
+        if not (ffmpeg.is_file() and ffprobe.is_file()):
+            return settings
+        profile = _getenv("CONVERSION_COLOR_SAMPLING", "420" if compact else "adaptive")
+        if compact and profile != "420":
+            raise ValueError("Qualified compact media pair requires Profile 0")
         return replace(settings, ffmpeg=str(ffmpeg), ffprobe=str(ffprobe),
-                       color_sampling=_getenv("CONVERSION_COLOR_SAMPLING", "adaptive"))
+                       color_sampling=profile)
     return settings
 
 

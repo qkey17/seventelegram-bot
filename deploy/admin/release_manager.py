@@ -25,9 +25,13 @@ PIN = re.compile(r"[a-zA-Z0-9_-]+==[0-9][a-zA-Z0-9.]*"
                  r"(?: --hash=sha256:[a-f0-9]{64})+")
 MAX_UPLOAD = 4 * 1024**2
 MAX_TAR = 12 * 1024**2
+MAX_MEDIA_BINARY = 3 * 1024**2
 DIRECTORIES = {"bot", "converter", "deploy", "experiments", "jobs", "seven_tv"}
 PACKAGES = {"bot", "converter", "jobs", "seven_tv"}
 FILES = {"REVISION", "main.py", "config.py", "deploy/runtime-lock.txt", "experiments/recover_spool.py"}
+MEDIA_PIN = ".media/manifest.json"
+MEDIA_BINARIES = {".media/bin/ffmpeg", ".media/bin/ffprobe"}
+MEDIA_FILES = MEDIA_BINARIES | {MEDIA_PIN}
 SAFE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
             "HOME": "/var/lib/7tg-deploy", "PYTHONNOUSERSITE": "1", "PIP_CONFIG_FILE": "/dev/null"}
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -85,12 +89,37 @@ def names(payload):
             module = (len(path.parts) == 2 and path.parts[0] in PACKAGES
                       and re.fullmatch(r"[a-z_][a-z_0-9]*\.py", path.name))
             require(member.type in {tarfile.REGTYPE, tarfile.AREGTYPE} and not member.issparse()
-                    and (name in FILES or module), "unexpected release entry")
+                    and (name in FILES or name in MEDIA_FILES or module), "unexpected release entry")
+            if name in MEDIA_FILES:
+                require(0 < member.size <= (MAX_MEDIA_BINARY if name in MEDIA_BINARIES else 4096),
+                        "invalid compact media entry size")
             data = archive.extractfile(member).read()
             require(len(data) == member.size, "incomplete archive entry")
             files[name] = data
     require(FILES <= files.keys(), "incomplete application snapshot")
     return files
+
+
+def compact_manifest(files):
+    present = MEDIA_FILES.intersection(files)
+    if not present:
+        return None
+    require(present == MEDIA_FILES, "incomplete compact media pair")
+    try:
+        pin = json.loads(files[MEDIA_PIN].decode("ascii"))
+        require(pin["architecture"] == "x86_64" and type(pin["profile"]) is int and pin["profile"] == 0
+                and set(pin["tools"]) == {"ffmpeg", "ffprobe"}, "invalid compact media profile")
+        for dependency in ("libvpx9", "libc6"):
+            require(re.fullmatch(r"[0-9][0-9a-zA-Z.+:~-]{0,79}", pin[dependency]),
+                    "invalid compact media dependency version")
+        for name, record in pin["tools"].items():
+            data = files[f".media/bin/{name}"]
+            require(type(record["size"]) is int and len(data) == record["size"]
+                    and DIGEST.fullmatch(record["sha256"])
+                    and hashlib.sha256(data).hexdigest() == record["sha256"], "compact media hash mismatch")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise Refused("invalid compact media manifest") from exc
+    return pin
 
 
 def validate(payload, sha, checksum):
@@ -103,7 +132,20 @@ def validate(payload, sha, checksum):
     require(0 < len(pins) <= 64 and all(PIN.fullmatch(pin) for pin in pins), "invalid wheel lock")
     require(len({p.split("==", 1)[0].lower().replace("_", "-") for p in pins}) == len(pins),
             "duplicate wheel pin")
+    compact_manifest(files)
     return files
+
+
+def verify_compact_runtime(release, pin):
+    require(os.uname().machine == pin["architecture"], "compact media architecture mismatch")
+    for dependency in ("libvpx9", "libc6"):
+        installed = subprocess.run(
+            ["/usr/bin/dpkg-query", "-W", "-f=${Version}", dependency], env=SAFE_ENV, cwd="/",
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, check=True, timeout=5,
+        ).stdout
+        require(installed == pin[dependency], "compact media dependency version mismatch")
+    for name in sorted(MEDIA_BINARIES):
+        command([str(release / name), "-version"], timeout=8)
 
 
 def install(release):
@@ -218,9 +260,14 @@ class Releases:
         try:
             for name, value in sorted(files.items()):
                 path = target / name
-                path.parent.mkdir(mode=0o755, exist_ok=True)
+                path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
                 with path.open("xb") as output:
                     output.write(value)
+                if name in MEDIA_BINARIES:
+                    path.chmod(0o755)
+            pin = compact_manifest(files)
+            if pin is not None:
+                verify_compact_runtime(target, pin)
             installer(target)
             (target / ".bundle-sha256").write_text(checksum + "\n", encoding="ascii")
             target.chmod(0o755)

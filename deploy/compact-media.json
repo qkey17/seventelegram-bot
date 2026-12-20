@@ -1,0 +1,25 @@
+{
+  "architecture": "x86_64",
+  "ubuntu_ffmpeg": "7:6.1.1-3ubuntu5",
+  "libvpx9": "1.14.0-1ubuntu2.3",
+  "archive": {
+    "name": "7tg-compact-media-6.1.1-x86_64.tar.gz",
+    "size": 1413800,
+    "sha256": "234802fb82ac518591d63d792904b4b4d377143db67378cf449b4da6e870a1de",
+    "url": "https://github.com/qkey17/seventelegram-bot/releases/download/compact-media-6.1.1-1/7tg-compact-media-6.1.1-x86_64.tar.gz",
+    "python": "3.12.3",
+    "zlib": "1.3"
+  },
+  "tools": {
+    "ffmpeg": {
+      "size": 1833712,
+      "sha256": "e73cec858a7aa54a72292e61d60f2dddbe55ad1b71300fbc27a80b3155dac885"
+    },
+    "ffprobe": {
+      "size": 1740464,
+      "sha256": "412c32695e60a4098d9888e9b9664c1577885cb979000d57d6f779b8ad4ff602"
+    }
+  },
+  "profile": 0,
+  "libc6": "2.39-0ubuntu8.13"
+}

@@ -1,6 +1,13 @@
 name: Build or deploy 7TG
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/7tg-release.yml
+      - config.py
+      - deploy/**
+      - tests/**
   workflow_dispatch:
     inputs:
       sha:
@@ -16,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: 7tg-release
+  group: 7tg-release-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -31,10 +38,14 @@ jobs:
           persist-credentials: false
       - name: Select exact reviewed revision
         env:
-          RELEASE_SHA: ${{ inputs.sha }}
+          RELEASE_SHA: ${{ inputs.sha || github.sha }}
         run: |
           [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          git merge-base --is-ancestor "$RELEASE_SHA" origin/main
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$RELEASE_SHA" == "$GITHUB_SHA" && "$GITHUB_BASE_REF" == main ]]
+          else
+            git merge-base --is-ancestor "$RELEASE_SHA" origin/main
+          fi
           git checkout --detach "$RELEASE_SHA"
       - name: Install Linux prerequisites
         run: |
@@ -70,12 +81,41 @@ jobs:
       - name: Build production-only archive
         id: bundle
         env:
-          RELEASE_SHA: ${{ inputs.sha }}
+          RELEASE_SHA: ${{ inputs.sha || github.sha }}
         run: |
-          .venv/bin/python deploy/build-release.py "$RELEASE_SHA" release.tar.gz
-          .venv/bin/python deploy/build-release.py "$RELEASE_SHA" rebuilt.tar.gz
+          set -euo pipefail
+          media=()
+          if test -f deploy/compact-media.json; then
+            pinned_url="$(.venv/bin/python -c 'import json; print(json.load(open("deploy/compact-media.json"))["archive"]["url"])')"
+            [[ "$pinned_url" == "https://github.com/${GITHUB_REPOSITORY}/releases/download/"* ]]
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --max-time 40 --max-filesize 4194304 -o compact-media.tar.gz "$pinned_url"
+            media=(--media compact-media.tar.gz)
+          fi
+          .venv/bin/python deploy/build-release.py "$RELEASE_SHA" release.tar.gz "${media[@]}"
+          .venv/bin/python deploy/build-release.py "$RELEASE_SHA" rebuilt.tar.gz "${media[@]}"
           cmp release.tar.gz rebuilt.tar.gz
           printf 'checksum=%s\n' "$(sha256sum release.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Check the release-local compact pair
+        if: hashFiles('deploy/compact-media.json') != ''
+        run: |
+          set -euo pipefail
+          media="$(mktemp -d)"
+          trap 'rm -rf -- "$media"' EXIT
+          tar -xzf release.tar.gz -C "$media" .media/bin/ffmpeg .media/bin/ffprobe
+          export PYTHONPATH=tests TG7_REQUIRE_RESCUE_FIXTURES=1
+          PATH="$media/.media/bin:$PATH" .venv/bin/python -m unittest -v \
+            test_core.VideoTests.test_bounded_rescue_fits_hard_animations_without_relaxing_alpha \
+            test_core.VideoTests.test_native_cadence_alpha_and_reproducible_output \
+            test_resource_slot.LinuxSlotTests.test_real_animated_core_through_admission \
+            test_resource_slot.LinuxSlotTests.test_sigkill_owner_real_ffmpeg \
+            test_resource_slot.LinuxSlotTests.test_sigkill_owner_real_ffprobe \
+            test_resource_slot.LinuxSlotTests.test_sigkill_owner_and_intermediate_real_nested_ffprobe
+          mkdir "$media/probe-test"
+          ln -s "$media/.media/bin/ffprobe" "$media/probe-test/ffprobe"
+          PATH="$media/probe-test:$PATH" .venv/bin/python -m unittest -v \
+            test_core.VideoTests.test_probe_rejects_video_with_audio \
+            test_core.VideoTests.test_probe_distinguishes_vp9_profiles
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: 7tg-release
@@ -83,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   oracle:
-    if: inputs.deploy && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-24.04
     environment: oracle-7tg

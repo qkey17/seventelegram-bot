@@ -1,0 +1,124 @@
+{
+  "items": [
+    {
+      "key": "wave",
+      "name": "Привет!",
+      "file": "wave.webm",
+      "poster": "wave.webp",
+      "emojis": [
+        "👋"
+      ],
+      "animated": true
+    },
+    {
+      "key": "orbit",
+      "name": "Лунный друг",
+      "file": "orbit.webp",
+      "poster": "orbit.webp",
+      "emojis": [
+        "🌙"
+      ],
+      "animated": false
+    },
+    {
+      "key": "leaf",
+      "name": "Лесной гость",
+      "file": "leaf.webp",
+      "poster": "leaf.webp",
+      "emojis": [
+        "🌿"
+      ],
+      "animated": false
+    },
+    {
+      "key": "spark",
+      "name": "Искра",
+      "file": "spark.webm",
+      "poster": "spark.webp",
+      "emojis": [
+        "✨"
+      ],
+      "animated": true
+    },
+    {
+      "key": "peach",
+      "name": "Розовые щёки",
+      "file": "peach.webp",
+      "poster": "peach.webp",
+      "emojis": [
+        "😊"
+      ],
+      "animated": false
+    },
+    {
+      "key": "wink",
+      "name": "Подмигнул",
+      "file": "wink.webp",
+      "poster": "wink.webp",
+      "emojis": [
+        "😉"
+      ],
+      "animated": false
+    },
+    {
+      "key": "mellow",
+      "name": "Тихий час",
+      "file": "mellow.webp",
+      "poster": "mellow.webp",
+      "emojis": [
+        "😴"
+      ],
+      "animated": false
+    },
+    {
+      "key": "pop",
+      "name": "Ура!",
+      "file": "pop.webm",
+      "poster": "pop.webp",
+      "emojis": [
+        "🙌"
+      ],
+      "animated": true
+    },
+    {
+      "key": "berry",
+      "name": "Ягода",
+      "file": "berry.webp",
+      "poster": "berry.webp",
+      "emojis": [
+        "🍓"
+      ],
+      "animated": false
+    },
+    {
+      "key": "music",
+      "name": "В ритме",
+      "file": "music.webm",
+      "poster": "music.webp",
+      "emojis": [
+        "🎵"
+      ],
+      "animated": true
+    },
+    {
+      "key": "cloud",
+      "name": "Облачко",
+      "file": "cloud.webp",
+      "poster": "cloud.webp",
+      "emojis": [
+        "☁️"
+      ],
+      "animated": false
+    },
+    {
+      "key": "puff",
+      "name": "Бух",
+      "file": "puff.webp",
+      "poster": "puff.webp",
+      "emojis": [
+        "💥"
+      ],
+      "animated": false
+    }
+  ]
+}

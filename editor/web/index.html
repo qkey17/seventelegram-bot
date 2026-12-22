@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0e0e10">
+  <title>Редактор эмодзи · 7TG</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <link rel="stylesheet" href="/editor.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+<header>
+  <div class="header">
+    <img class="logo" src="/logo.svg" alt="">
+    <div class="brand"><strong>7TG Converter</strong><span id="save-status" role="status">Открываем черновик</span></div>
+    <div class="spacer"></div>
+    <button class="primary" type="button" id="prepare-zip">Подготовить ZIP</button>
+  </div>
+</header>
+<main class="wrap">
+  <div class="intro">
+    <div class="intro-copy">
+      <h1><input id="draft-title" aria-label="Название коллекции" maxlength="120"></h1>
+      <p id="count"></p>
+    </div>
+    <div class="menu-wrap">
+      <button id="add-menu" type="button" aria-expanded="false" aria-controls="sources">＋ Добавить</button>
+      <div class="menu" id="sources" hidden>
+        <button id="from-7tv" type="button">Набор 7TV по ссылке</button>
+        <button id="choose-files" type="button">Файлы или ZIP</button>
+        <button id="choose-folder" type="button">Папка</button>
+      </div>
+    </div>
+  </div>
+  <div class="toolbar">
+    <div class="tabs" aria-label="Включение в набор">
+      <button type="button" data-scope="included" aria-pressed="true">В наборе <span id="in-count"></span></button>
+      <button type="button" data-scope="excluded" aria-pressed="false">Исключённые <span id="out-count"></span></button>
+    </div>
+    <input id="search" class="search" type="search" placeholder="Поиск по названию или эмодзи" aria-label="Поиск">
+    <div class="menu-wrap">
+      <button id="more-menu" class="more-button" type="button" aria-label="Другие действия" aria-expanded="false" aria-controls="actions">⋯</button>
+      <div class="menu actions-menu" id="actions" hidden>
+        <label class="menu-label" for="media-filter">Тип и источник</label>
+        <select id="media-filter"><option value="all">Все типы</option><option value="animation">Анимация</option>
+          <option value="static">Статика</option><option value="unknown">Тип не определён</option>
+          <option value="7tv">Из 7TV</option><option value="local">Локальные</option></select>
+        <button id="play-toggle" type="button">Приостановить анимацию</button>
+        <button id="select-visible" type="button">Выделить найденные</button>
+        <button id="order-toggle" type="button">Изменить порядок</button>
+        <button id="global-labels" type="button">Назначить эмодзи всем</button>
+        <button id="export-plan" type="button">Скачать план</button>
+        <button id="export-from-menu" type="button" hidden>Скачать ZIP</button>
+        <button id="publication-history-button" type="button" hidden>Мои публикации</button>
+        <button id="draft-menu" type="button">Черновики</button>
+      </div>
+    </div>
+  </div>
+  <div class="order-help" id="order-help" hidden>
+    <span>Выберите элемент, затем место назначения. На компьютере можно перетащить карточку.</span>
+    <button type="button" id="finish-order">Готово</button>
+  </div>
+  <div id="empty" class="empty" hidden></div>
+  <div id="board" class="board" aria-label="Элементы коллекции"></div>
+</main>
+<div class="selection" id="selection" hidden>
+  <strong id="selection-count"></strong>
+  <button id="preview-selected" type="button" hidden>Предпросмотр</button>
+  <button id="bulk-labels" type="button">Эмодзи</button>
+  <button id="bulk-inclusion" type="button"></button>
+  <button id="clear-selection" type="button" class="quiet" aria-label="Снять выделение">✕</button>
+</div>
+<input type="file" id="files" multiple accept=".zip,.png,.webp,.gif,.avif,.webm" hidden>
+<input type="file" id="folder" webkitdirectory multiple hidden>
+<output id="notice" role="status" hidden></output>
+
+<dialog id="link-dialog">
+  <form id="set-form">
+    <h2>Открыть набор 7TV</h2>
+    <label for="set-link">Ссылка на набор</label>
+    <input id="set-link" type="url" placeholder="https://7tv.app/emote-sets/…" autocomplete="off" spellcheck="false" required>
+    <div class="dialog-actions"><button type="button" data-close="link-dialog">Отмена</button>
+      <button id="open-set" type="submit" class="primary">Открыть набор</button></div>
+  </form>
+</dialog>
+
+<dialog id="emoji-dialog">
+  <form id="bulk-form">
+    <h2>Связанные эмодзи</h2>
+    <p id="emoji-scope"></p>
+    <label for="bulk-input">Стандартные эмодзи</label>
+    <input id="bulk-input" placeholder="Например, 👍 ✨" maxlength="220" autocomplete="off">
+    <label for="bulk-mode">Действие</label>
+    <select id="bulk-mode"><option value="replace">Заменить список</option><option value="append">Добавить к списку</option></select>
+    <div class="dialog-actions"><button type="button" data-close="emoji-dialog">Отмена</button>
+      <button type="submit" class="primary">Применить</button></div>
+  </form>
+</dialog>
+
+<dialog id="draft-dialog">
+  <h2>Черновики</h2>
+  <label for="draft-select">Черновик на этом устройстве</label>
+  <select id="draft-select"></select>
+  <div class="dialog-actions"><button id="open-demo" type="button">Открыть пример</button>
+    <button id="new-draft" type="button">Новый черновик</button>
+    <button type="button" data-close="draft-dialog" class="primary">Готово</button></div>
+</dialog>
+
+<dialog id="preview-dialog">
+  <h2 id="preview-name">Предпросмотр</h2>
+  <div class="preview-art" id="preview-art"></div>
+  <div class="dialog-actions"><button type="button" data-close="preview-dialog">Закрыть</button></div>
+</dialog>
+
+<dialog id="export-dialog">
+  <form id="export-form">
+    <h2>Подготовить набор</h2>
+    <p>Подготовленные файлы и манифест будут загружены одним ZIP.</p>
+    <p id="export-status" role="status"></p>
+    <progress id="export-progress" max="1" value="0" hidden></progress>
+    <ul id="export-errors" class="errors" hidden></ul>
+    <div class="dialog-actions"><button id="cancel-export" type="button">Закрыть</button>
+      <button id="start-export" type="submit" class="primary">Подготовить ZIP</button></div>
+  </form>
+</dialog>
+<dialog id="auth-dialog" aria-labelledby="auth-title">
+  <h2 id="auth-title">Вход в редактор</h2>
+  <p id="auth-status" role="status"></p>
+  <div class="dialog-actions"><a id="auth-link" class="dialog-link primary" target="_blank" rel="noopener noreferrer">Открыть бота</a></div>
+</dialog>
+<dialog id="publish-dialog" aria-labelledby="publish-title">
+  <form id="publish-form">
+    <h2 id="publish-title">Создать набор Telegram</h2>
+    <div id="publication-fields">
+      <label for="publication-title">Название набора</label>
+      <input id="publication-title" maxlength="64" required>
+      <label class="check"><input id="publication-consent" type="checkbox" required>
+        <span>У меня есть право использовать эти эмодзи. Набор будет доступен по ссылке.</span></label>
+      <label class="check" id="merge-row" hidden><input id="merge-publication" type="checkbox">
+        <span>Объединить одинаковые файлы и их связанные эмодзи</span></label>
+    </div>
+    <p id="publish-status" role="status"></p>
+    <progress id="publish-progress" max="1" value="0" hidden></progress>
+    <ul id="published-links" hidden></ul>
+    <div class="dialog-actions"><button id="stop-publication" type="button">Закрыть</button>
+      <button id="confirm-publication" class="primary" type="submit">Создать набор</button></div>
+  </form>
+</dialog>
+<dialog id="history-dialog" aria-labelledby="history-title">
+  <h2 id="history-title">Мои публикации</h2>
+  <ul id="publication-history"></ul>
+  <div class="dialog-actions"><button type="button" data-close="history-dialog">Закрыть</button></div>
+</dialog>
+</body>
+</html>

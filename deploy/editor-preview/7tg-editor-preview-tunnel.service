@@ -1,0 +1,32 @@
+[Unit]
+Description=Temporary Quick Tunnel for the 7TG pre-release editor
+After=network-online.target 7tg-editor-preview-proxy.socket
+Requires=7tg-editor-preview-proxy.socket
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=seventg-editor-preview
+Group=seventg-editor-preview
+Environment=GOMEMLIMIT=48MiB GOMAXPROCS=2
+ExecStart=/opt/7tg-editor-preview/tools/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18842 --metrics 127.0.0.1:18983
+CPUQuota=25%
+CPUWeight=10
+MemoryHigh=64M
+MemoryMax=96M
+MemorySwapMax=0
+TasksMax=24
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/etc/7tg -/etc/7tg-editor-preview -/var/lib/7tg-editor-preview -/var/lib/tdb-bot-api -/run/dbus -/run/docker.sock -/run/containerd -/run/podman -/run/systemd/private -/run/user
+IPAddressAllow=127.0.0.1/32 127.0.0.53/32
+IPAddressDeny=localhost link-local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7

@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 import re
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update, WebAppInfo
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
@@ -20,6 +20,8 @@ from seven_tv.api import parse_link
 SCHEDULER_KEY = "scheduler"
 CANCEL_PREFIX = "7tg:cancel:"
 CANCEL_PATTERN = re.compile(r"^(?:cancel_job|7tg:cancel:[0-9a-f]{32})$")
+EDITOR_ZIP = "7tg:zip:"
+EDITOR_ZIP_PATTERN = re.compile(r"^7tg:zip:(?:[a-fA-F0-9]{24}|[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25})$")
 
 LOG = logging.getLogger(__name__)
 
@@ -111,15 +113,83 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if "7tv.app" in text:
             await message.reply_text(BAD_LINK, parse_mode=ParseMode.HTML)
         return
+    editor = context.application.bot_data.get("editor")
+    if editor is not None and target.kind == "set" and chat.type == "private" and chat.id == user.id:
+        from editor.auth import EditorError
+
+        try:
+            await _editor_options(message, editor, user.id, target.id)
+        except EditorError:
+            await _submit(context, message, user.id, chat.id, target)
+        return
+    await _submit(context, message, user.id, chat.id, target)
+
+
+async def _submit(context, message, owner, chat, target):
     scheduler = context.application.bot_data[SCHEDULER_KEY]
     settings = context.application.bot_data.get("settings")
     presenter = TelegramJob(message, settings.receipts if settings else None)
     try:
-        scheduler.submit(user.id, chat.id, target, notify=presenter.notify, send=presenter.send,
+        scheduler.submit(owner, chat, target, notify=presenter.notify, send=presenter.send,
                          finish=presenter.finish)
     except SubmissionError as exc:
         await message.reply_text(SUBMISSION_MESSAGES.get(str(exc), "⚠️ <b>Задание не принято</b>"),
                                  parse_mode=ParseMode.HTML)
+
+
+async def editor_zip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, chat = update.callback_query, update.effective_chat
+    if (query is None or query.message is None or chat is None or chat.type != "private"
+            or chat.id != query.from_user.id or not isinstance(query.data, str)
+            or not EDITOR_ZIP_PATTERN.fullmatch(query.data)):
+        return
+    target = parse_link("https://7tv.app/emote-sets/" + query.data[len(EDITOR_ZIP):])
+    await query.answer()
+    if target is not None:
+        await _submit(context, query.message, query.from_user.id, chat.id, target)
+
+
+async def _editor_options(message, editor, owner, source=None):
+    origin, authorization = editor
+    mini = await blocking(authorization.launch, owner, source)
+    browser = await blocking(authorization.launch, owner, source)
+    buttons = [[InlineKeyboardButton("Скачать ZIP", callback_data=EDITOR_ZIP + source)]] if source else []
+    buttons.extend([
+        [InlineKeyboardButton("Открыть редактор", web_app=WebAppInfo(origin + "/#launch=" + mini))],
+        [InlineKeyboardButton("Открыть в браузере", url=origin + "/#enter=" + browser)],
+    ])
+    await message.reply_text("Что сделать с набором?" if source else "Откройте редактор 7TG.",
+                             reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def editor_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    from editor.auth import EditorError
+
+    chat, user, message = update.effective_chat, update.effective_user, update.effective_message
+    if chat is None or user is None or message is None or chat.type != "private" or chat.id != user.id:
+        return
+    try:
+        await _editor_options(message, context.application.bot_data["editor"], user.id)
+    except EditorError:
+        await message.reply_text("Редактор пока недоступен. Попробуйте чуть позже.")
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    editor = context.application.bot_data.get("editor")
+    args = context.args or []
+    if editor is None or len(args) != 1 or not args[0].startswith("edit_"):
+        return await about_command(update, context)
+    from editor.auth import EditorError
+
+    chat, user, message = update.effective_chat, update.effective_user, update.effective_message
+    if chat is None or user is None or message is None or chat.type != "private" or chat.id != user.id:
+        return
+    try:
+        approved = await blocking(editor[1].approve, user.id, args[0][5:])
+    except EditorError:
+        approved = False
+    await message.reply_text("Вход подтверждён. Вернитесь в редактор." if approved
+                             else "Ссылка на вход истекла. Откройте редактор из сообщения с набором.")
 
 
 async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

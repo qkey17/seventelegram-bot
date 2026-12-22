@@ -1,0 +1,8 @@
+[Unit]
+Description=Loopback relay socket for the 7TG production editor
+[Socket]
+ListenStream=127.0.0.1:18843
+Backlog=32
+NoDelay=yes
+[Install]
+WantedBy=sockets.target

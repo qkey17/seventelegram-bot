@@ -1,0 +1,21 @@
+[Unit]
+Description=Relay the editor tunnel from loopback to its Unix socket
+
+[Service]
+User=seventg-editor-preview
+Group=seventg-editor-preview
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=24 /run/7tg-editor-preview/http.sock
+MemoryMax=16M
+TasksMax=6
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+InaccessiblePaths=-/etc/7tg -/etc/7tg-editor-preview -/var/lib/7tg-editor-preview -/var/lib/tdb-bot-api -/run/dbus -/run/docker.sock -/run/containerd -/run/podman -/run/systemd/private -/run/user
+IPAddressAllow=127.0.0.1/32
+IPAddressDeny=any

@@ -1,0 +1,11 @@
+[Unit]
+Description=Bounded workspace for the 7TG production editor
+
+[Mount]
+What=/opt/7tg/editor-work.ext4
+Where=/var/lib/7tg-editor
+Type=ext4
+Options=loop,nosuid,nodev,noexec
+
+[Install]
+WantedBy=local-fs.target

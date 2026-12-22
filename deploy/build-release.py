@@ -15,6 +15,9 @@ PATHS = (
     "converter/_process.py", "converter/_render.py", "converter/_timing.py",
     "converter/_vp9.py", "converter/core.py", "deploy/runtime-lock.txt",
     "experiments/recover_spool.py",
+    "editor/auth.py", "editor/catalog.py", "editor/preview.py", "editor/production.py",
+    "editor/publication.py", "editor/server.py", "editor/telegram_publish.py",
+    "editor/validation.py", "editor/workshop.py", "editor/web",
 )
 MEDIA_PIN = "deploy/compact-media.json"
 MAX_COMPACT_ARCHIVE = 4 * 1024**2

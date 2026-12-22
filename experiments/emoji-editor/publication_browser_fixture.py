@@ -1,0 +1,62 @@
+"""Isolated HTTPS fixture for Chromium; the HTTP handler and journal are real."""
+import argparse
+import json
+from pathlib import Path
+import ssl
+import sys
+from time import time
+
+import httpx
+
+from config import conversion_settings
+from editor.auth import Authorization, State
+from editor.catalog import EditorSevenTV
+from editor.server import EditorServer
+
+sys.path.insert(0, str(Path("tests").resolve()))
+from test_editor_publication import FakeTelegram, SET_ID, TOKEN, signed  # test fixtures only
+
+
+def mock_catalog():
+    def respond(_request):
+        item = {"alias":"Fixture 7TV", "emote":{"id":"01F6PWXW5R0005589X3BDJC4QC",
+                "flags":{"animated":False,"private":False},"deleted":False,
+                "images":[{"url":"https://cdn.7tv.app/emote/01F6PWXW5R0005589X3BDJC4QC/1x.webp",
+                           "mime":"image/webp","width":32,"height":32,"frameCount":1,"size":140}]}}
+        value = {"data":{"emoteSets":{"emoteSet":{"id":SET_ID,"name":"Коллекция 7TV",
+                 "updatedAt":"2026-12-20T00:00:00Z","emotes":{"totalCount":1,"items":[item]}}}}}
+        return httpx.Response(200, stream=httpx.ByteStream(json.dumps(value).encode()))
+    return EditorSevenTV(transport=httpx.MockTransport(respond))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory",type=Path)
+    parser.add_argument("--port",type=int,default=8844)
+    parser.add_argument("--approve")
+    args = parser.parse_args()
+    base = args.directory
+    state = State(base/"browser-state", TOKEN)
+    authorization = Authorization(state,TOKEN)
+    if args.approve:
+        assert not authorization.approve(101,args.approve)
+        assert authorization.approve(102,args.approve)
+        return
+    origin = f"https://localhost:{args.port}"
+    launches = {"mini":authorization.launch(101,SET_ID), "browser":authorization.launch(102,None),
+                "init":signed(101,int(time()),query_id="fixture-webview")}
+    (base/"browser-launches.json").write_text(json.dumps(launches),encoding="utf-8")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(base/"browser-cert.pem",base/"browser-key.pem")
+    with EditorServer(args.port,conversion_settings(Path.cwd()),None,origin=origin,
+                      state=state,token=TOKEN,telegram=FakeTelegram(),catalog_factory=mock_catalog) as server:
+        server.socket = tls.wrap_socket(server.socket,server_side=True)
+        print(origin,flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

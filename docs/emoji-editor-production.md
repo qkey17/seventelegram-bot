@@ -1,5 +1,7 @@
 # Production редактор 7TG на Oracle
 
+Выпуск `8a05e2037333ec04545f9f2c5a732139857ab430` работает на [seventelegram.duckdns.org](https://seventelegram.duckdns.org/) с сертификатом Let’s Encrypt и таймером Certbot. Подтверждены polling, HTTPS readiness, проверка initData, отказ без сеанса, подготовка одного выбранного исходника 7TV и побайтовое сохранение локального PNG. Проверочный Cloudflare-контур остановлен. SHA предыдущего снимка 7TG для штатного отката `1a4b85dec7a681d6f30e869209be6c8a6932c479`. [Защищённый deployment](https://github.com/qkey17/seventelegram-bot/actions/runs/51038243968).
+
 Редактор использует постоянный DNS-адрес в отдельном site Nginx. Для первого включения нужен свободный FQDN владельца с публичной записью A на IPv4 Oracle. Для этого имени не должно быть AAAA, ведущей на хост без этого виртуального сервера. DNS и HTTPS должны быть проверены снаружи до передачи адреса боту. Существующие виртуальные хосты и их сертификаты остаются в своих файлах. [Выбор виртуального хоста](https://nginx.org/en/docs/http/server_names.html), [Certbot webroot](https://eff-certbot.readthedocs.io/en/stable/using.html#webroot).
 
 ## Предварительная подготовка

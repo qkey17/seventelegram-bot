@@ -4,7 +4,8 @@ set -euo pipefail
 umask 077
 [[ $(id -u) = 0 ]]
 action=${1:?apply or rollback}
-file=/etc/nginx/sites-enabled/7tg-editor.conf
+# Keep the existing IP virtual host first for connections without SNI.
+file=/etc/nginx/sites-enabled/zzzz-7tg-editor.conf
 backup=/etc/nginx/7tg-editor.previous
 exec 9>/run/lock/7tg-editor-nginx
 flock -x 9

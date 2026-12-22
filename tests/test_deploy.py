@@ -119,6 +119,31 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(release.Refused):
                 release.validate(data, sha, digest)
 
+    def test_editor_runtime_admits_media_and_excludes_admin_files(self):
+        assets = {"editor/production.py": b"pass", "editor/web/index.html": b"<html></html>",
+                  "editor/web/demo/wave.webm": b"video"}
+        valid = bundle(media=assets)
+        self.assertTrue(assets.keys() <= release.validate(valid, NEW, hash_of(valid)).keys())
+        for name in ("editor/web/token.pem", "editor/web/admin/run.py",
+                     "deploy/editor-production/50-editor.conf"):
+            with self.subTest(name=name), self.assertRaises(release.Refused):
+                invalid = bundle(media={**assets, name: b"admin"})
+                release.validate(invalid, NEW, hash_of(invalid))
+
+    def test_editor_virtual_host_is_named_and_has_only_dedicated_upstream(self):
+        spec = importlib.util.spec_from_file_location(
+            "editor_vhost", MODULE.parents[1] / "editor-production/vhost.py")
+        renderer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(renderer)
+        rendered = renderer.render("editor.example.org", tls=True)
+        self.assertIn("server_name editor.example.org;", rendered)
+        self.assertIn("proxy_pass http://127.0.0.1:18843;", rendered)
+        self.assertNotIn("default_server", rendered)
+        self.assertNotIn("ssl_certificate", renderer.render("editor.example.org", tls=False))
+        for value in ("", "editor.example.org; include /etc/nginx", "129.153.145.173", "*.example.org"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                renderer.render(value, tls=True)
+
     def test_admin_assets_have_fixed_executable_users_and_no_archive_unit(self):
         source = MODULE.parent
         sudoers = (source / "7tg.sudoers").read_text()

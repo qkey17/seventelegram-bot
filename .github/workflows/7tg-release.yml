@@ -6,6 +6,11 @@ on:
     paths:
       - .github/workflows/7tg-release.yml
       - config.py
+      - main.py
+      - bot/**
+      - editor/**
+      - jobs/**
+      - seven_tv/**
       - deploy/**
       - tests/**
   workflow_dispatch:

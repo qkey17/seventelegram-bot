@@ -81,7 +81,7 @@ class Variant:
 class Emote:
     id: str | None
     name: str
-    animated: bool
+    animated: bool | None  # Local inputs may defer classification until conversion.
     variants: tuple[Variant, ...] = ()
     error: str | None = None
 

@@ -709,8 +709,9 @@ class Scheduler:
                     stage = "output_validation"
                     format_ = converted.format
                     size = converted.path.stat().st_size
-                    maximum = self.options.video_budget if item.animated else STATIC_BYTES
-                    if (format_ not in ("webp", "png", "webm") or (format_ == "webm") != item.animated
+                    video = format_ == "webm"
+                    maximum = self.options.video_budget if video else STATIC_BYTES
+                    if (format_ not in ("webp", "png", "webm") or (item.animated is not None and video != item.animated)
                             or converted.validation != "local" or not 0 < size <= maximum):
                         converted.path.unlink()
                         last_error = "unexpected_output"

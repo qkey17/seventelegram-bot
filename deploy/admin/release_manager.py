@@ -26,12 +26,14 @@ PIN = re.compile(r"[a-zA-Z0-9_-]+==[0-9][a-zA-Z0-9.]*"
 MAX_UPLOAD = 4 * 1024**2
 MAX_TAR = 12 * 1024**2
 MAX_MEDIA_BINARY = 3 * 1024**2
-DIRECTORIES = {"bot", "converter", "deploy", "experiments", "jobs", "seven_tv"}
-PACKAGES = {"bot", "converter", "jobs", "seven_tv"}
+DIRECTORIES = {"bot", "converter", "deploy", "experiments", "jobs", "seven_tv",
+               "editor", "editor/web", "editor/web/demo"}
+PACKAGES = {"bot", "converter", "jobs", "seven_tv", "editor"}
 FILES = {"REVISION", "main.py", "config.py", "deploy/runtime-lock.txt", "experiments/recover_spool.py"}
 MEDIA_PIN = ".media/manifest.json"
 MEDIA_BINARIES = {".media/bin/ffmpeg", ".media/bin/ffprobe"}
 MEDIA_FILES = MEDIA_BINARIES | {MEDIA_PIN}
+EDITOR_WEB = re.compile(r"editor/web/(?:[a-z][a-z0-9-]*\.(?:html|css|mjs|json|svg)|demo/[a-z0-9-]+\.(?:webp|webm))")
 SAFE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
             "HOME": "/var/lib/7tg-deploy", "PYTHONNOUSERSITE": "1", "PIP_CONFIG_FILE": "/dev/null"}
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -89,7 +91,10 @@ def names(payload):
             module = (len(path.parts) == 2 and path.parts[0] in PACKAGES
                       and re.fullmatch(r"[a-z_][a-z_0-9]*\.py", path.name))
             require(member.type in {tarfile.REGTYPE, tarfile.AREGTYPE} and not member.issparse()
-                    and (name in FILES or name in MEDIA_FILES or module), "unexpected release entry")
+                    and (name in FILES or name in MEDIA_FILES or module or EDITOR_WEB.fullmatch(name)),
+                    "unexpected release entry")
+            if EDITOR_WEB.fullmatch(name):
+                require(0 < member.size <= 256 * 1024, "invalid editor web entry size")
             if name in MEDIA_FILES:
                 require(0 < member.size <= (MAX_MEDIA_BINARY if name in MEDIA_BINARIES else 4096),
                         "invalid compact media entry size")

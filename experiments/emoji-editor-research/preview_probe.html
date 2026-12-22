@@ -1,0 +1,179 @@
+<!doctype html><meta charset="utf-8"><title>7TG capability probe</title>
+<script>
+const timeout = (work, ms = 6500) => Promise.race([
+  work, new Promise((_, fail) => setTimeout(() => fail(new Error("deadline")), ms))
+]);
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("test-7tg", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("drafts");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+function transfer(db, write, value) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("drafts", write ? "readwrite" : "readonly");
+    const store = tx.objectStore("drafts");
+    const operation = write ? store.put(value, "fixed") : store.get("fixed");
+    tx.oncomplete = () => resolve(operation.result);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function imagePreview(path, mime) {
+  const response = await fetch(path);
+  const bytes = await response.arrayBuffer();
+  const blob = new Blob([bytes], {type: mime});
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+  img.src = url;
+  try {
+    await img.decode();
+    const result = {native_decode: true, width: img.naturalWidth, height: img.naturalHeight};
+    try {
+      if (globalThis.ImageDecoder && await ImageDecoder.isTypeSupported(mime)) {
+        const decoder = new ImageDecoder({data: bytes, type: mime, preferAnimation: true});
+        try {
+          await decoder.tracks.ready;
+          const frames = decoder.tracks.selectedTrack.frameCount;
+          result.webcodecs_frames = frames;
+          if (frames > 1) {
+            const snapshots = [];
+            for (const index of [0, Math.floor(frames / 2)]) {
+              const frame = (await decoder.decode({frameIndex: index})).image;
+              try {
+                const cv = document.createElement("canvas");
+                cv.width = frame.displayWidth;
+                cv.height = frame.displayHeight;
+                cv.getContext("2d").drawImage(frame, 0, 0);
+                snapshots.push(cv.toDataURL());
+              } finally { frame.close(); }
+            }
+            result.frames_differ = snapshots[0] !== snapshots[1];
+          }
+        } finally { decoder.close(); }
+      }
+    } catch (error) { result.webcodecs_error = error.name; }
+    return result;
+  } finally { URL.revokeObjectURL(url); }
+}
+function once(el, event, action) {
+  return new Promise((resolve, reject) => {
+    el.addEventListener(event, resolve, {once: true});
+    el.addEventListener("error", () => reject(new Error("media error")), {once: true});
+    action();
+  });
+}
+async function videoPreview() {
+  const media = document.createElement("video");
+  media.preload = "auto";
+  media.playsInline = true;
+  media.muted = true;
+  media.loop = true;
+  document.body.append(media);
+  const blob = await (await fetch("/ready.webm")).blob();
+  const url = URL.createObjectURL(blob);
+  try {
+    await once(media, "loadeddata", () => { media.src = url; });
+    const cv = document.createElement("canvas");
+    cv.width = media.videoWidth;
+    cv.height = media.videoHeight;
+    const ctx = cv.getContext("2d",{willReadFrequently:true});
+    const snapshot = () => {
+      ctx.clearRect(0,0,cv.width,cv.height);
+      ctx.drawImage(media,0,0);
+      const pixels = ctx.getImageData(0,0,cv.width,cv.height).data;
+      const alpha = Array.from(pixels).filter((_, i) => i % 4 === 3);
+      return {pixels:cv.toDataURL(), transparent:alpha.includes(0), solid:alpha.includes(255)};
+    };
+    const first = snapshot();
+    await media.play();
+    const playbackStarted = !media.paused;
+    media.pause();
+    await once(media,"seeked",() => {media.currentTime=media.duration/2;});
+    const middle = snapshot();
+    return {width:media.videoWidth,height:media.videoHeight,duration:media.duration,playbackStarted,
+            frames_differ:first.pixels!==middle.pixels,corner_or_background_transparent:middle.transparent,
+            solid_pixels:middle.solid};
+  } finally { URL.revokeObjectURL(url); media.remove(); }
+}
+async function cdnPreview() {
+  const url = "https://cdn.7tv.app/emote/01F6PWXW5R0005589X3BDJC4QC/1x.webp";
+  const result = {};
+  try {
+    const img = new Image();
+    img.referrerPolicy = "no-referrer";
+    img.src = url;
+    await timeout(img.decode(), 5000);
+    result.direct_image = [img.naturalWidth,img.naturalHeight];
+  } catch (error) { result.direct_image_error = error.name; }
+  try {
+    const reply = await fetch(url,{mode:"cors",credentials:"omit",referrerPolicy:"no-referrer",signal:AbortSignal.timeout(5000)});
+    const blob = await reply.blob();
+    result.fetch = {status:reply.status,type:reply.type,mime:blob.type,bytes:blob.size};
+  } catch (error) { result.fetch_error = error.name; }
+  try {
+    const poster = await fetch(url.replace("1x.webp","1x_static.webp"),{credentials:"omit",
+      referrerPolicy:"no-referrer",signal:AbortSignal.timeout(5000)});
+    const blob = await poster.blob();
+    const handle = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.src = handle;
+      await img.decode();
+      result.poster={status:poster.status,bytes:blob.size,width:img.naturalWidth};
+      if (globalThis.ImageDecoder && await ImageDecoder.isTypeSupported(blob.type)) {
+        const decoder = new ImageDecoder({data:await blob.arrayBuffer(),type:blob.type});
+        try {
+          await decoder.tracks.ready;
+          result.poster.decoded_frames=decoder.tracks.selectedTrack.frameCount;
+        } finally { decoder.close(); }
+      }
+    } finally { URL.revokeObjectURL(handle); }
+  } catch (error) { result.poster_error=error.name; }
+  return result;
+}
+
+addEventListener("DOMContentLoaded",async () => {
+  const result = {user_agent:navigator.userAgent, loopback:true};
+  try {
+    const local = new File([await (await fetch("/ready.png")).blob()], "one.png", {type:"image/png"});
+    const picker = document.createElement("input");
+    picker.type = "file";
+    picker.multiple = true;
+    const files = new DataTransfer();
+    files.items.add(local);
+    picker.files = files.files;
+    result.file = {blob_selection_round_trip: picker.files[0].size===local.size,
+                   webkitdirectory_property: "webkitdirectory" in picker,
+                   showDirectoryPicker: typeof globalThis.showDirectoryPicker==="function",
+                   native_picker_manually_exercised:false};
+    const db = await openDb();
+    if (!location.search) {
+      await transfer(db,true,{files:[local], ordered:["one"], emojis:["😺","❤️"]});
+      db.close();
+      location.replace("/?readback");
+      return;
+    }
+    const restored = await transfer(db,false);
+    db.close();
+    result.reload = {same_origin_draft:restored.ordered[0]==="one",blob_bytes_match:restored.files[0].size===local.size,
+                     emoji_graphemes_preserved:restored.emojis.join("")==="😺❤️",
+                     opfs_api_visible:typeof navigator.storage?.getDirectory==="function"};
+    const probes = [
+      ["gif",imagePreview("/source.gif","image/gif")],
+      ["animated_webp",imagePreview("/sample.webp","image/webp")],
+      ["animated_avif",imagePreview("/sample.avif","image/avif")],
+      ["vp9_webm",videoPreview()],
+      ["source_cdn",cdnPreview()],
+    ];
+    await Promise.all(probes.map(async ([label,promise]) => {
+      try { result[label]=await timeout(promise,12000); }
+      catch (error) { result[label]={error:error.message.slice(0,50)}; }
+    }));
+  } catch (error) { result.error=error.name; }
+  await fetch("/result",{method:"POST",body:JSON.stringify(result)});
+});
+</script><body></body>

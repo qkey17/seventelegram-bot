@@ -1,0 +1,56 @@
+[Unit]
+Description=7TG editor pre-release application
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/7tg-editor-preview
+ConditionPathIsMountPoint=/var/lib/7tg-editor-preview
+StartLimitIntervalSec=180
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=seventg-editor-preview
+Group=seventg-editor-preview
+SupplementaryGroups=tcd-7tg
+WorkingDirectory=/opt/7tg-editor-preview/current
+RuntimeDirectory=7tg-editor-preview
+RuntimeDirectoryMode=0750
+EnvironmentFile=/etc/7tg-editor-preview/app.env
+LoadCredential=telegram-token:/etc/7tg-editor-preview/telegram-token
+LoadCredential=preview-owner:/etc/7tg-editor-preview/owner
+Environment=TG7_PREVIEW_DATA=/var/lib/7tg-editor-preview
+Environment=TMPDIR=/var/lib/7tg-editor-preview/tmp
+Environment=TG7_SPOOL=/var/lib/7tg-editor-preview/queue
+Environment=TG7_RESOURCE_MODE=required TG7_RESOURCE_PROTOCOL=v2 TG7_JOBS_WORKERS=1
+Environment=TG7_JOBS_DISK_BYTES=536870912 TG7_CONVERSION_TIMEOUT_SECONDS=20 TG7_CONVERSION_COLOR_SAMPLING=420
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+ExecStart=/opt/7tg-editor-preview/current/.venv/bin/python -s -B -m editor.preview
+CPUQuota=100%
+CPUWeight=25
+MemoryHigh=192M
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=48
+LimitNOFILE=512
+IOAccounting=yes
+TimeoutStartSec=50s
+TimeoutStopSec=45s
+KillMode=mixed
+Restart=on-failure
+RestartPreventExitStatus=78
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/7tg-editor-preview /run/tcd-7tg/resource.lock /run/tcd-7tg/tcd-demand.lock
+InaccessiblePaths=-/run/dbus -/run/docker.sock -/run/containerd -/run/podman -/run/systemd/private -/run/user -/var/lib/tdb-bot-api -/etc/7tg
+IPAddressAllow=127.0.0.53/32
+IPAddressDeny=localhost link-local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7

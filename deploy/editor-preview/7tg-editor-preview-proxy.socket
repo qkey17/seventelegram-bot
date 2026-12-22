@@ -1,0 +1,7 @@
+[Unit]
+Description=Loopback bridge for the temporary 7TG editor tunnel
+
+[Socket]
+ListenStream=127.0.0.1:18842
+NoDelay=yes
+Backlog=32

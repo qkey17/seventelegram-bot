@@ -13,6 +13,7 @@ from editor.validation import validate
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--name", required=True)
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--owner-record", type=Path, required=True)
     parser.add_argument("--state", type=Path, required=True)
@@ -40,7 +41,7 @@ def main():
             items.append({"sha256":sha256(data).hexdigest(),"format":profile["format"],
                           "size":len(data),"emojis":labels})
         plan = {"draft":"aa99d48b-b939-4d69-bca2-6e4b9780cfc0","revision":1,
-                "title":"7TG editor verification","items":items}
+                "name":args.name,"title":"7TG editor verification","items":items}
         def start():
             return Publications(state,token,bot["username"],telegram,worker=False)
         service = start()
@@ -49,8 +50,8 @@ def main():
             for pos, row in enumerate(items):
                 receipt = service.receipts.issue(owner,row["sha256"],row["format"])
                 service.put(owner,job["id"],pos,assets[pos],receipt)
-            job = service.confirm(owner,job["id"],True)
-        assert service.confirm(owner,job["id"],True)["id"] == job["id"]
+            job = service.confirm(owner,job["id"])
+        assert service.confirm(owner,job["id"])["id"] == job["id"]
         deadline = monotonic() + 105
         restarts = 0
         while job["status"] in {"queued","running"} and monotonic() < deadline:
@@ -67,13 +68,26 @@ def main():
             return 1
         part, = job["parts"]
         slug = part["url"].rsplit("/",1)[-1]
+        assert slug == args.name + "_by_" + bot["username"].lower()
         proof = telegram.read(slug)
         rows = proof["stickers"]
         actual = [bool(row.get("is_video")) for row in rows]
         assert actual == [False,True]
         assert [row.get("emoji") for row in rows] == ["👍","👋"]
         assert telegram.video_digest(rows[1]) == items[1]["sha256"]
-        data = {"bot":"dedicated test bot","private_owner_previously_verified":True,"messages_sent":0,
+        # Restart after the terminal transaction, before delivering its durable notice.
+        service.close()
+        service = start()
+        assert service.deliver()
+        with state.transaction(write=False) as db:
+            notice = db.execute("SELECT state, attempts FROM publication_notices WHERE job=?", (job["id"],)).fetchone()
+            assert tuple(notice) == ("sent", 1)
+        assert not service.deliver()
+        # Telegram resolves an occupied name even if the letter case differs.
+        assert telegram.read(slug.swapcase()) is not None
+        data = {"bot":"dedicated test bot","private_owner_previously_verified":True,"messages_sent":1,
+                "notification_after_restart":True,"duplicate_delivery_prevented":True,
+                "slug_matches_request":True,"occupied_case_insensitive_readback":True,
                 "status":"done","types":["static","video"],"submitted_emoji_counts":[2,2],
                 "primary_emoji_readback_order":True,"video_bytes_preserved":True,
                 "worker_restarts":restarts,"same_confirmation":True,"created_sets":1}

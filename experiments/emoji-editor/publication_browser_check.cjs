@@ -6,102 +6,217 @@ const path = require("node:path");
 const [url,output,executablePath,playwrightPath,python] = process.argv.slice(2);
 const {chromium} = require(path.resolve(playwrightPath));
 const click = (page,css) => page.locator(css).click();
-const menu = async (page,css) => { await click(page,"#more-menu"); await click(page,css); };
 const count = (page,n) => page.waitForFunction(n => document.querySelector("#in-count")?.textContent === String(n), n);
-
+const files = ["leaf.webp","wave.webm","cloud.webp","berry.webp","spark.webm","pop.webm",
+    "mellow.webp","music.webm","orbit.webp","peach.webp","puff.webp","wink.webp"].map(x=>path.resolve("editor/web/demo",x));
+const shot = async (page,name) => {
+    await page.waitForTimeout(300);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+        Array.from(document.querySelectorAll("dialog[open],#create:not([hidden]),#selection:not([hidden])"))
+            .every(node => node.scrollWidth <= node.clientWidth+1)),name+" overflow");
+    await page.screenshot({path:path.join(output,name+".png")});
+};
+const upload = (page,items) => page.locator("#files").setInputFiles(items);
+const status = (page,part) => page.waitForFunction(part=>document.querySelector("#publish-status").textContent.includes(part),part);
+async function select(page) {
+    await click(page,'.card[aria-label="leaf.webp"]');
+    await click(page,"#preview-selected");
+    await page.locator("#preview-art img:not([hidden])").waitFor();
+    await click(page,'[data-close="preview-dialog"]');
+    await page.fill("#search","wave");
+    assert.equal(await page.locator(".card").count(),1);
+    await click(page,".card");
+    await page.fill("#search","");
+    await click(page,"#bulk-inclusion");
+    await count(page,10);
+    await click(page,'[data-scope="excluded"]');
+    await click(page,'.card[aria-label="leaf.webp"]');
+    await click(page,'.card[aria-label="wave.webm"]');
+    await click(page,"#bulk-inclusion");
+    await count(page,12);
+    await click(page,'[data-scope="included"]');
+}
 (async () => {
     const entries = JSON.parse(await readFile(path.join(output,"browser-launches.json"),"utf8"));
     const browser = await chromium.launch({headless:true, executablePath});
+    let current;
     try {
-        const desktop = await browser.newContext({ignoreHTTPSErrors:true,viewport:{width:1440,height:900},acceptDownloads:true});
-        await desktop.route("https://telegram.org/js/telegram-web-app.js", route => route.fulfill({
-            contentType:"text/javascript",body:"window.Telegram={WebApp:{ready(){},initData:" + JSON.stringify(entries.init) + "}};"
-        }));
-        const page = await desktop.newPage();
         const errors = [];
-        page.on("pageerror", error => errors.push(String(error)));
-        let preparationItems = 0, sentPrepared = 0, staged = 0;
-        page.on("request", request => {
-            const route = new URL(request.url()).pathname;
-            if (/\/prepare\/[a-f0-9]{32}\/item\//.test(route)) preparationItems++;
-            if (/\/publication\/[a-f0-9]{32}\/file\//.test(route)) {
-                assert.match(request.headers()["x-7tg-prepared"],/^[a-f0-9]{64}$/);
-                sentPrepared++;
-            }
-            if (route === "/api/publication/stage") staged++;
-        });
-        await page.goto(url + "/#launch=" + entries.mini);
-        await page.locator('.card[aria-label="Fixture 7TV"]').waitFor();
-        assert.equal(await page.locator("#draft-title").inputValue(),"Коллекция 7TV");
-        await click(page,'.card[aria-label="Fixture 7TV"]');
-        await click(page,"#bulk-inclusion");
-        await page.locator("#files").setInputFiles([path.resolve("editor/web/demo/leaf.webp"),
-            path.resolve("editor/web/demo/wave.webm")]);
-        await count(page,2);
-        await click(page,"#prepare-zip");
-        await page.locator("#publication-consent").check();
-        await click(page,"#confirm-publication");
-        await page.getByText("Назначьте хотя бы один связанный эмодзи", {exact:false}).waitFor();
-        assert.equal(staged,0);
-        await click(page,"#stop-publication");
-        await menu(page,"#global-labels");
-        await page.locator("#bulk-input").fill("👍 ✨");
-        await click(page,'#bulk-form button[type="submit"]');
-        await menu(page,"#export-from-menu");
-        const zip = page.waitForEvent("download");
-        await click(page,"#start-export");
-        await (await zip).saveAs(path.join(output,"browser-prepared.zip"));
-        await click(page,"#cancel-export");
-        assert.equal(preparationItems,2);
-        await click(page,"#prepare-zip");
-        await page.locator("#publication-title").fill("Пробный набор");
-        await page.locator("#publication-consent").check();
-        await page.screenshot({path:path.join(output,"publication-confirmation.png")});
-        const accepted = page.waitForResponse(response => new URL(response.url()).pathname === "/api/publication/stage");
-        await click(page,"#confirm-publication");
-        const result = await (await accepted).json();
-        await page.getByText("Наборы готовы · 2 из 2").waitFor();
-        assert.equal(preparationItems,2);
-        assert.equal(sentPrepared,2);
-        assert.equal(staged,1);
-        const href = await page.locator("#published-links a").getAttribute("href");
-        assert.match(href,/^https:\/\/t\.me\/addemoji\/e[a-f0-9]{24}_by_fixture_bot$/);
-        await page.screenshot({path:path.join(output,"publication-complete.png")});
-        await page.reload();
-        await count(page,2);
-        await menu(page,"#publication-history-button");
-        await click(page,'#publication-history button[data-publication="' + result.id + '"]');
-        await page.getByText("Наборы готовы · 2 из 2").waitFor();
+        const make = async (mini,width,height,local=false) => {
+            const context = await browser.newContext({ignoreHTTPSErrors:true,viewport:{width,height},
+                isMobile:mini,hasTouch:mini});
+            await context.route("https://telegram.org/js/telegram-web-app.js",route => route.fulfill({
+                contentType:"text/javascript",body:mini ? "window.Telegram={WebApp:{ready(){},initData:" +
+                    JSON.stringify(local ? entries.localInit : entries.init) + "}};" : ""}));
+            await context.route("https://cdn.7tv.app/**",route=>route.fulfill({path:files[0],contentType:"image/webp"}));
+            const page = await context.newPage();
+            current = page;
+            page.setDefaultTimeout(10000);
+            page.on("pageerror", e=>errors.push(e.message));
+            page.on("console", m=>{if(m.type()==="error") console.error(m.text().slice(0,140));});
+            await page.goto(url+(mini ? "/#launch="+(local ? entries.local : entries.mini) : "/#enter="+entries.browser));
+            return page;
+        };
+        const mini = await make(true,390,844);
+        await count(mini,1);
+        await shot(mini,"mini-auto-import");
+        await click(mini,".card");
+        await click(mini,"#bulk-inclusion");
+        await count(mini,0);
+        await mini.reload();
+        await count(mini,1);
+        await upload(mini,files);
+        await count(mini,1);
+        assert.equal(await mini.locator("#sources").isVisible(),false);
 
-        const mobile = await browser.newContext({ignoreHTTPSErrors:true,viewport:{width:390,height:844},
-            isMobile:true,hasTouch:true});
-        await mobile.route("https://telegram.org/js/telegram-web-app.js", route =>
-            route.fulfill({contentType:"text/javascript",body:""}));
-        const pair = await mobile.newPage();
-        pair.on("pageerror", error => errors.push(String(error)));
-        await pair.goto(url + "/#enter=" + entries.browser);
-        const confirm = pair.getByText("Подтвердить в Telegram",{exact:true});
-        await confirm.waitFor();
-        await pair.screenshot({path:path.join(output,"browser-pairing-mobile.png")});
-        const deepLink = new URL(await confirm.getAttribute("href"));
-        const challenge = deepLink.searchParams.get("start").slice(5);
-        execFileSync(python,["-m","experiments.emoji-editor.publication_browser_fixture",output,"--approve",challenge]);
-        await count(pair,12);
-        await menu(pair,"#publication-history-button");
-        await pair.getByText("Публикаций пока нет.").waitFor();
-        const forbidden = await pair.evaluate(async id => {
-            const reply = await fetch("/api/publication/" + id + "/status", {
-                method:"POST",headers:{"Content-Type":"application/json","X-7TG-Editor":"1",
-                    Authorization:"Bearer " + sessionStorage.getItem("7tg-editor-session")},body:"{}"
-            });
-            return reply.status;
-        },result.id);
-        assert.equal(forbidden,404);
+        const page = await make(false,1440,900);
+        const link = page.locator("#auth-link");
+        await page.getByText("Подтвердить в Telegram",{exact:true}).waitFor();
+        const challenge = new URL(await link.getAttribute("href")).searchParams.get("start").slice(5);
+        execFileSync(python,["-B","-m","experiments.emoji-editor.publication_browser_fixture",output,"--approve",challenge]);
+        await page.locator("#set-link").waitFor();
+        // Seed an old active draft for this exact account and origin.
+        await page.evaluate(async () => {
+            const {api} = await import("/media.mjs"), {openStore} = await import("/store.mjs");
+            const {newDraft,localItem} = await import("/model.mjs");
+            const db = await openStore((await api("auth/session",{})).workspace);
+            const d = newDraft("OLD");
+            d.items.push(localItem("old.png",{kind:"file"}));
+            await db.save(d,null);
+        });
+        await page.reload();
+        await page.locator("#set-link").waitFor();
+        await shot(page,"desktop-import");
+        assert.equal(await page.evaluate(async ()=>{
+            const {api}=await import("/media.mjs"), {openStore}=await import("/store.mjs");
+            const db=await openStore((await api("auth/session",{})).workspace);
+            return (await db.load(await db.active())).title;
+        }),"OLD");
+        await page.fill("#set-link","https://7tv.app/emote-sets/01M5SXSSG9QE3YT2P21T4HVJGH");
+        await click(page,"#open-set");
+        await count(page,1);
+        await page.reload();
+        await page.locator("#set-link").waitFor();
+        await upload(page,path.resolve(output,"incoming.zip"));
+        await count(page,4);
+        await page.reload();
+        await page.locator("#set-link").waitFor();
+        await page.locator("#folder").setInputFiles(path.resolve(output,"picked-folder"));
+        await count(page,2);
+        await page.reload();
+        await page.locator("#set-link").waitFor();
+        await upload(page,files);
+        await count(page,12);
+        await click(page,"#create");
+        await page.fill("#publication-title","Лесные истории");
+        await page.fill("#publication-name","Forest_7");
+        await shot(page,"desktop-form");
+        await click(page,"#stop-publication");
+        assert.equal(await page.locator("#more-menu,.card-info,#draft-title,#publication-consent,#export-dialog").count(),0);
+        await select(page);
+        await click(page,".card:first-child");
+        await shot(page,"desktop-grid");
+        await click(page,"#clear-selection");
+        await page.setViewportSize({width:320,height:640});
+        await click(page,".card:first-child");
+        await shot(page,"narrow-grid");
+        await click(page,"#clear-selection");
+        await page.setViewportSize({width:390,height:844});
+        await select(page);
+        await shot(page,"mobile-grid");
+        await page.reload();
+        await page.locator("#set-link").waitFor();
+        let starts=0;
+        page.on("request",r=>{if(r.url().endsWith("/prepare/start")||r.url().endsWith("/publication/stage")) starts++;});
+        const buffer=await readFile(files[0]);
+        await upload(page,Array.from({length:201},(_,i)=>({name:i+".webp",mimeType:"image/webp",buffer})));
+        await count(page,201);
+        assert(await page.locator("#create").isDisabled());
+        assert.match(await page.innerText("#limit"),/ещё 1\./);
+        await shot(page,"mobile-limit");
+        await click(page,".card:first-child");
+        await click(page,"#bulk-inclusion");
+        await count(page,200);
+        assert(await page.locator("#create").isEnabled());
+        assert.equal(starts,0);
+        await page.reload();
+        await page.locator("#set-link").waitFor();
+        await upload(page,files.slice(0,3));
+        await count(page,3);
+        await click(page,"#create");
+        await page.fill("#publication-title","Лесные истории");
+        for (const bad of ["1a","Cats_","A__b","тест","A".repeat(50)]) {
+            await page.fill("#publication-name",bad);
+            await click(page,"#confirm-publication");
+            await status(page,"Проверьте");
+        }
+        assert.equal(starts,0);
+        await page.fill("#publication-name","Forest_7");
+        assert.equal(await page.innerText("#publish-status"),"");
+        await shot(page,"mobile-form");
+        // Drop the HTTP response after commit. The client must recover the same ID.
+        let confirmed=0, job;
+        await page.route("**/publication/*/confirm",async route=>{
+            const r=await route.fetch();
+            job=await r.json();
+            confirmed++;
+            await route.abort();
+        });
+        await click(page,"#confirm-publication");
+        await status(page,"Задание принято");
+        assert.equal(confirmed,1);
+        assert.equal(starts,2);
+        assert.equal(job.status,"queued");
+        await shot(page,"mobile-accepted");
+        const session = await page.evaluate(()=>sessionStorage.getItem("7tg-editor-session"));
+        await page.close();
+        current=mini;
+        await mini.waitForTimeout(3500);
+        const result = await mini.evaluate(async ({session,id})=>{
+            const r=await fetch("/api/publication/"+id+"/status",{method:"POST",headers:{"Content-Type":"application/json",
+                "X-7TG-Editor":"1",Authorization:"Bearer "+session},body:"{}"});
+            return r.json();
+        },{session,id:job.id});
+        assert.equal(result.status,"done");
+        const forbidden = await mini.evaluate(async id => {
+            const {api} = await import("/media.mjs");
+            return api("publication/"+id+"/status",{}).then(()=>false,e=>e.message==="not_found");
+        },job.id);
+        assert(forbidden);
+        assert.equal(result.sent,3);
+        assert.equal(result.parts[0].url,"https://t.me/addemoji/Forest_7_by_fixture_bot");
+        const app = await make(true,390,844,true);
+        await app.locator("#set-link").waitFor();
+        await shot(app,"mini-import");
+        await upload(app,files.slice(0,3));
+        await count(app,3);
+        await click(app,'.card[aria-label="cloud.webp"]');
+        await click(app,"#bulk-inclusion");
+        await count(app,2);
+        await click(app,"#create");
+        let conversions=0;
+        app.on("request",r=>{if(r.url().includes("/item/")) conversions++;});
+        await app.fill("#publication-title","Два эмодзи");
+        await app.fill("#publication-name","forest_7");
+        await click(app,"#confirm-publication");
+        await status(app,"занято");
+        assert.equal(conversions,2);
+        await app.fill("#publication-name","Mini_7");
+        await click(app,"#confirm-publication");
+        await status(app,"@Stickers");
+        assert.equal(conversions,2);
+        assert.equal(await app.locator("#published-links a").getAttribute("href"),"https://t.me/addemoji/Mini_7_by_fixture_bot");
+        await shot(app,"mini-done");
+        await app.reload();
+        await app.locator("#set-link").waitFor();
+        assert.equal(await app.locator("dialog[open],.card").count(),0);
         assert.deepEqual(errors,[]);
-        const proof = {browser:browser.version(),viewports:[[1440,900],[390,844]],launchSourceRestored:true,
-            rejectsMissingLabels:true,zipExported:true,preparedFilesReused:2,ordinaryBrowserApprovedByOwner:true,
-            isolation404:true,linksReadBack:true,historyAfterRefresh:true};
+        const proof={browser:browser.version(),viewports:[[1440,900],[320,640],[390,844]],mockTelegram:true,
+            mock7TV:true,existingDraftPreserved:true,limitBlocked:true,confirmed,closedTabResult:result.status,sent:result.sent,miniNameRetry:true,miniPrepared:conversions,miniSuccess:true};
         await writeFile(path.join(output,"browser-results.json"),JSON.stringify(proof,null,2)+"\n");
         console.log(JSON.stringify(proof));
+    } catch(e) {
+        if(current && !current.isClosed()) console.log((await current.locator("body").innerText()).slice(0,600));
+        throw e;
     } finally { await browser.close(); }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().catch(error => {console.error(error);process.exitCode=1;});

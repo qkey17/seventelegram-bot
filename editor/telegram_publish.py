@@ -40,6 +40,13 @@ class Telegram:
             parameters = answer.get("parameters")
             retry = parameters.get("retry_after") if isinstance(parameters, dict) else None
             raise ApiFailure("retry", retry if type(retry) is int and retry > 0 else 5)
+        if method == "createNewStickerSet" and response.status_code == 400 and answer.get("ok") is False:
+            description = str(answer.get("description", "")).lower().replace("_", " ")
+            if "name" in description:
+                if "occupied" in description or "taken" in description or "already" in description:
+                    raise ApiFailure("publication_taken")
+                if "invalid" in description or "short" in description or "long" in description:
+                    raise ApiFailure("publication_name")
         if method == "getStickerSet" and response.status_code == 400:
             description = str(answer.get("description", "")).casefold()
             if "stickerset_invalid" in description or "sticker set not found" in description:
@@ -47,6 +54,12 @@ class Telegram:
         if response.status_code in {400, 401, 403, 404} and answer.get("ok") is False:
             raise ApiFailure("rejected")
         raise ApiFailure("ambiguous")
+
+    def notify(self, owner, text):
+        reply = self.call("sendMessage", {"chat_id": owner, "text": text,
+                                         "link_preview_options": {"is_disabled": True}})
+        if not isinstance(reply, dict) or not isinstance(reply.get("message_id"), int):
+            raise ApiFailure("ambiguous")
 
     def profile(self):
         me = self.call("getMe")

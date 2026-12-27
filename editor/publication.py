@@ -17,7 +17,8 @@ from .telegram_publish import ApiFailure
 
 
 PART = 200
-MAX_ITEMS = 1200
+MAX_ITEMS = PART
+SHORT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*")
 MAX_OWNER = 96 * 1024**2
 MAX_GLOBAL = 192 * 1024**2
 STAGING_AGE = 3600
@@ -36,8 +37,18 @@ def opaque(value):
     return value
 
 
+def set_name(base, username):
+    suffix = "_by_" + username
+    if (not isinstance(base, str) or len(base) + len(suffix) > 64
+            or not SHORT_NAME.fullmatch(base) or "__" in suffix):
+        raise EditorError("publication_name")
+    return base + suffix
+
+
 def decode_plan(payload, emoji):
     try:
+        if isinstance(payload, dict) and isinstance(payload.get("items"), list) and len(payload["items"]) > MAX_ITEMS:
+            raise EditorError("publication_limit")
         draft = payload["draft"]
         if not isinstance(draft, str) or str(UUID(draft)) != draft:
             raise ValueError
@@ -114,9 +125,15 @@ class Publications:
                        data BLOB, file_id TEXT, unique_id TEXT, custom_id TEXT,
                        phase TEXT NOT NULL DEFAULT 'ready', attempts INTEGER NOT NULL DEFAULT 0,
                        checks INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job,pos))""",
+                    """CREATE TABLE IF NOT EXISTS publication_notices (
+                       job TEXT PRIMARY KEY REFERENCES publications(id) ON DELETE CASCADE,
+                       state TEXT NOT NULL DEFAULT 'pending', due REAL NOT NULL DEFAULT 0,
+                       attempts INTEGER NOT NULL DEFAULT 0)""",
                     "CREATE TABLE IF NOT EXISTS publication_rate (key TEXT PRIMARY KEY, due REAL NOT NULL)",
                 ):
                     db.execute(statement)
+                if "named" not in {row["name"] for row in db.execute("PRAGMA table_info(publications)")}:
+                    db.execute("ALTER TABLE publications ADD COLUMN named INTEGER NOT NULL DEFAULT 0")
             if worker:
                 self.thread = Thread(target=self.run, name="7tg-publication", daemon=True)
                 self.thread.start()
@@ -133,7 +150,9 @@ class Publications:
 
     def _prune(self, db, now):
         db.execute("DELETE FROM publications WHERE status='staging' AND updated<?", (now - STAGING_AGE,))
-        db.execute("""DELETE FROM publications WHERE status IN ('done','cancelled','review','failed') AND updated<?""",
+        db.execute("""DELETE FROM publications WHERE status IN ('done','cancelled','review','failed') AND updated<?
+                      AND NOT EXISTS (SELECT 1 FROM publication_notices
+                                      WHERE job=publications.id AND state='pending')""",
                    (now - RECORD_AGE,))
 
     def _status(self, db, job):
@@ -166,17 +185,25 @@ class Publications:
 
     def stage(self, owner, payload):
         draft, revision, title, items = decode_plan(payload, self.emoji)
-        key = json.dumps([owner, draft, revision], separators=(",", ":")).encode()
-        fingerprint = sha256(json.dumps([title, items], ensure_ascii=False).encode()).hexdigest()
+        slug = set_name(payload.get("name"), self.username)
+        fingerprint = sha256(json.dumps([title, slug, items], ensure_ascii=False).encode()).hexdigest()
         now = int(self.clock())
         with self.state.transaction() as db:
             self._prune(db, now)
             existing = db.execute("SELECT * FROM publications WHERE owner=? AND draft=? AND revision=?",
                                   (owner, draft, revision)).fetchone()
             if existing is not None:
-                if existing["status"] == "staging" and existing["fingerprint"] != fingerprint:
+                if existing["fingerprint"] != fingerprint:
                     raise EditorError("publication_exists", 409)
                 return self._status(db, existing)
+            # BEGIN IMMEDIATE serializes case-insensitive reservations across sessions.
+            prior = db.execute("""SELECT p.* FROM parts JOIN publications p ON p.id=parts.job
+                                  WHERE slug=? COLLATE NOCASE""", (slug,)).fetchone()
+            if prior:
+                if prior["owner"] != owner or prior["status"] != "staging":
+                    raise EditorError("publication_taken", 409)
+                # A new submission can replace only our own unconfirmed upload.
+                db.execute("DELETE FROM publications WHERE id=?", (prior["id"],))
             reserved = sum(row[2] for row in items)
             count, active, owner_size = db.execute("""SELECT count(*),sum(status IN ('staging','queued','running')),
                  sum(reserved) FROM publications WHERE owner=? AND (created>? OR reserved>0)""",
@@ -187,16 +214,10 @@ class Publications:
                 raise EditorError("quota", 429)
             job = uuid4().hex
             db.execute("""INSERT INTO publications
-                       (id,owner,draft,revision,fingerprint,title,status,total,reserved,created,updated)
-                       VALUES(?,?,?,?,?,?,'staging',?,?,?,?)""",
+                       (id,owner,draft,revision,fingerprint,title,status,total,reserved,created,updated,named)
+                       VALUES(?,?,?,?,?,?,'staging',?,?,?,?,1)""",
                        (job, owner, draft, revision, fingerprint, title, len(items), reserved, now, now))
-            parts = (len(items) - 1) // PART + 1
-            for number in range(parts):
-                suffix = f" · {number + 1}/{parts}" if parts > 1 else ""
-                part_title = title[:64 - len(suffix)].rstrip() + suffix
-                slug = "e" + sha256(key + bytes([number])).hexdigest()[:24] + "_by_" + self.username
-                db.execute("INSERT INTO parts (job,number,slug,title) VALUES(?,?,?,?)",
-                           (job, number, slug, part_title))
+            db.execute("INSERT INTO parts (job,number,slug,title) VALUES(?,0,?,?)", (job, slug, title))
             db.executemany("""INSERT INTO prepared_items (job,pos,digest,format,size,labels)
                            VALUES(?,?,?,?,?,?)""",
                            [(job, pos, digest, fmt, size, json.dumps(labels, ensure_ascii=False))
@@ -225,12 +246,12 @@ class Publications:
             db.execute("UPDATE publications SET updated=? WHERE id=?", (int(self.clock()), job))
         return {"saved": True}
 
-    def confirm(self, owner, job, consent):
-        if consent is not True:
-            raise EditorError("publication_consent")
+    def confirm(self, owner, job):
         with self.state.transaction() as db:
             row = self._owned(db, owner, job)
             if row["status"] == "staging":
+                if not row["named"] or row["total"] > MAX_ITEMS:
+                    raise EditorError("publication_plan")
                 if db.execute("SELECT 1 FROM prepared_items WHERE job=? AND data IS NULL", (job,)).fetchone():
                     raise EditorError("publication_incomplete", 409)
                 if db.execute("SELECT 1 FROM publications WHERE owner=? AND status IN ('queued','running')",
@@ -271,6 +292,9 @@ class Publications:
                              WHERE id=? AND status IN ('queued','running')""",
                              (status, reason, int(self.clock()), job)).rowcount
         if changed:
+            db.execute("INSERT INTO publication_notices (job) VALUES (?)", (job,))
+            if status in ("failed", "cancelled"):
+                db.execute("DELETE FROM parts WHERE job=? AND count=0", (job,))
             db.execute("UPDATE prepared_items SET data=NULL,file_id=NULL,unique_id=NULL WHERE job=?", (job,))
 
     def _wait(self, db, job, seconds):
@@ -337,7 +361,10 @@ class Publications:
                         db.execute("UPDATE publications SET errors=0 WHERE id=?", (identifier,))
                 return
             if self._read_prefix(part, prefix) != []:
-                self.terminal(identifier, "review", "publication_changed")
+                if not prefix and not item["attempts"]:
+                    self.terminal(identifier, "failed", "publication_taken")
+                else:
+                    self.terminal(identifier, "review", "publication_changed")
                 return
             with self.state.transaction() as db:
                 if db.execute("SELECT stopped FROM publications WHERE id=?", (identifier,)).fetchone()[0]:
@@ -348,6 +375,9 @@ class Publications:
             try:
                 self.telegram.write(job["owner"], part, item)
             except ApiFailure as error:
+                if error.kind in ("publication_name", "publication_taken") and not item["attempts"]:
+                    self.terminal(identifier, "failed", error.kind)
+                    return
                 if error.kind == "ambiguous":
                     with self.state.transaction() as db:
                         self._wait(db, identifier, SETTLE[0])
@@ -390,6 +420,10 @@ class Publications:
             self.terminal(identifier, "review", "publication_changed")
             return
         if extra:
+            # Content alone cannot prove who created a user-selected name in a race.
+            if job["named"] and part["count"] == 0 and item["phase"] != "ack":
+                self.terminal(identifier, "review", "publication_uncertain")
+                return
             observed = extra[0]
             expected_video = item["format"] == "webm"
             label = json.loads(item["labels"])[0]
@@ -420,10 +454,51 @@ class Publications:
             db.execute("UPDATE prepared_items SET checks=checks+1 WHERE job=? AND pos=?", (identifier, pos))
             self._wait(db, identifier, SETTLE[item["checks"]])
 
+    def deliver(self):
+        """Single worker, at-least-once attempts. Never repeat a set mutation here."""
+        now = self.clock()
+        with self.state.transaction(write=False) as db:
+            row = db.execute("""SELECT n.job,n.attempts,p.* FROM publication_notices n
+                              JOIN publications p ON n.job=p.id
+                              WHERE n.state='pending' AND n.due<=? AND NOT EXISTS (
+                                SELECT 1 FROM publication_rate WHERE key='telegram' AND due>?)
+                              ORDER BY n.due,n.rowid LIMIT 1""", (now, now)).fetchone()
+            if row is None:
+                return False
+            result = self._status(db, row)
+        message = notification(result)
+        state, due, rate_limited = "sent", 0, False
+        try:
+            self.telegram.notify(row["owner"], message)
+        except ApiFailure as error:
+            if error.kind == "retry":
+                rate_limited = True
+                due = self.clock() + error.seconds
+                state = "pending"
+            elif error.kind == "ambiguous" and row["attempts"] < 4:
+                due = self.clock() + 5 * 3 ** row["attempts"]
+                state = "pending"
+            else:
+                state = "failed"
+            if state == "failed":
+                LOG.warning("publication_notice_failed")
+        with self.state.transaction() as db:
+            if rate_limited:
+                db.execute("""INSERT INTO publication_rate VALUES('telegram',?)
+                              ON CONFLICT(key) DO UPDATE SET due=max(due,excluded.due)""", (due,))
+            db.execute("""UPDATE publication_notices SET state=?,due=?,attempts=attempts+?
+                          WHERE job=?""", (state, due, int(not rate_limited), row["job"]))
+        return True
+
     def run(self):
         while not self.stopping.is_set():
             try:
-                worked = self.tick()
+                delivered = self.deliver()
+            except Exception as error:
+                LOG.warning("publication_notice_step_failed type=%s", type(error).__name__)
+                delivered = False
+            try:
+                worked = self.tick() or delivered
             except Exception as error:
                 LOG.warning("telegram_publication_step_failed type=%s", type(error).__name__)
                 worked = False
@@ -433,3 +508,20 @@ class Publications:
             else:
                 self.wake.wait(0.8)
                 self.wake.clear()
+
+
+def notification(result):
+    status = result["status"]
+    heading = {
+        "done": "Набор создан.",
+        "review": "Требуется сверка с Telegram. Не запускайте создание повторно.",
+        "failed": "Не удалось завершить создание набора.",
+        "cancelled": "Создание набора остановлено.",
+    }[status]
+    if result["reason"] in ("publication_name", "publication_taken"):
+        heading = "Имя занято или недопустимо. Выберите другое короткое имя в редакторе."
+    lines = [heading, result["title"], f'Подтверждено: {result["sent"]} из {result["total"]}.']
+    lines.extend(part["url"] for part in result["parts"])
+    if status == "done":
+        lines.append("Привязки эмодзи можно изменить через @Stickers.")
+    return "\n".join(lines)

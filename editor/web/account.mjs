@@ -5,7 +5,8 @@ const pairingKey = "7tg-editor-pairing";
 const $ = id => document.getElementById(id);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function accept(result) {
+function accept(result, privateChat = false) {
+    sessionStorage.setItem("7tg-editor-private", privateChat ? "yes" : "no");
     sessionStorage.setItem(sessionKey, result.session);
     sessionStorage.removeItem(pairingKey);
     setSession(result.session);
@@ -15,6 +16,11 @@ function accept(result) {
 export async function authorize() {
     const mode = await (await fetch("/editor-mode.json", {cache:"no-store"})).json();
     if (!mode.bot) return null;
+    const account = await login(mode);
+    return {...account, bot: mode.bot};
+}
+
+async function login(mode) {
     const dialog = $("auth-dialog"), link = $("auth-link"), status = $("auth-status");
     dialog.addEventListener("cancel", event => event.preventDefault());
     const bridge = globalThis.Telegram?.WebApp;
@@ -28,7 +34,7 @@ export async function authorize() {
     let pending = JSON.parse(sessionStorage.getItem(pairingKey) || "null");
 
     try {
-        if (data && launch) return accept(await api("auth/mini", {data, launch}));
+        if (data && launch) return accept(await api("auth/mini", {data, launch}), true);
         if (enter && !data) {
             setSession(null);
             pending = await api("auth/browser", {launch:enter});
@@ -58,7 +64,7 @@ export async function authorize() {
                 const result = await api("auth/exchange", pending);
                 if (!result.pending) {
                     dialog.close();
-                    return accept(result);
+                    return accept(result, true);
                 }
             } catch (error) {
                 if (error.message === "network") continue;

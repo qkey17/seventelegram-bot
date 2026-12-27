@@ -22,7 +22,7 @@ from seven_tv.api import SevenTVError
 
 from .catalog import EditorSevenTV, metadata
 from .auth import Authorization, EditorError, State, credential, https_origin
-from .publication import Publications
+from .publication import MAX_ITEMS as PUBLICATION_LIMIT, Publications
 from .telegram_publish import ApiFailure, Telegram
 from .workshop import PreparationError, Workshop
 
@@ -272,9 +272,9 @@ class EditorHandler(BaseHTTPRequestHandler):
                     return service.put(owner, job, int(pos), data, self.headers.get("X-7TG-Prepared"))
                 finally:
                     self.server.item_slot.release()
-            payload = self.handle_json(128)
+            self.handle_json(128)
             if action == "confirm":
-                return service.confirm(owner, job, payload.get("consent"))
+                return service.confirm(owner, job)
             return {"status": service.status, "cancel": service.cancel}[action](owner, job)
         if self.path == "/api/publication/stage":
             return service.stage(owner, self.handle_json(1_600_000))
@@ -308,6 +308,9 @@ class EditorHandler(BaseHTTPRequestHandler):
                         result = self.catalog()
                     else:
                         payload = self.handle_json(400_000)
+                        if (owner is not None and isinstance(payload.get("items"), list)
+                                and len(payload["items"]) > PUBLICATION_LIMIT):
+                            raise RequestError("publication_limit", 400)
 
                         async def start():
                             async with asyncio.timeout(65):

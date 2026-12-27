@@ -131,7 +131,7 @@ def smoke(client, owner, token, auth):
             "remote_animation_seconds":round(remote_seconds,3),"local_animation_seconds":round(local_seconds,3)}
 
 
-def live(client, auth, output):
+def live(client, auth, output, name):
     prior=request(client,"publication/list",auth=auth)["jobs"]
     existing=next((row for row in prior if row["draft"]==LIVE_DRAFT),None)
     if existing is not None:
@@ -151,13 +151,13 @@ def live(client, auth, output):
             media.append(reply["receipt"])
     finally:
         request(client,prefix+"finish",auth=auth)
-    proposal={"draft":LIVE_DRAFT,"revision":1,"title":"7TG Oracle test 200","items":items}
+    proposal={"draft":LIVE_DRAFT,"name":name,"revision":1,"title":"7TG Oracle test 200","items":items}
     stage=request(client,"publication/stage",proposal,auth=auth)
     identifier=stage["id"]
     base="publication/"+identifier+"/"
     for number,raw in enumerate(source):
         request(client,base+"file/"+str(number),auth=auth,raw=raw,receipt=media[number])
-    request(client,base+"confirm",{"consent":True},auth=auth)
+    request(client,base+"confirm",{},auth=auth)
     output.write_text(json.dumps({"id":identifier,"confirmed_epoch":time(),
                                   "prepare_stage_seconds":round(monotonic()-clock,3),
                                   "fixtures":len(source),"unique_hashes":len(items)}),encoding="utf-8")
@@ -172,7 +172,10 @@ def main():
     parser.add_argument("owner",type=Path)
     parser.add_argument("output",type=Path)
     parser.add_argument("action",choices=["smoke","live","poll","verify"])
+    parser.add_argument("--name")
     args=parser.parse_args()
+    if args.action=="live" and not args.name:
+        parser.error("--name is required for live")
     origin=https_origin(args.origin)
     assert origin.endswith(".trycloudflare.com")
     owner_record=json.loads(args.owner.read_bytes())
@@ -185,7 +188,7 @@ def main():
         if args.action=="smoke":
             outcome=smoke(client,owner,token,auth)
         elif args.action=="live":
-            return live(client,auth,args.output)
+            return live(client,auth,args.output,args.name)
         else:
             previous=json.loads(args.output.read_bytes())
             status=request(client,"publication/"+previous["id"]+"/status",auth=auth)
